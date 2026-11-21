@@ -377,14 +377,14 @@ pub fn visible_home_items() -> impl Iterator<Item = &'static HomeItem> {
 }
 
 pub const HOME_ITEMS: &[HomeItem] = &[
-    // The YouTube home page itself — the personalized "My Feeds" view.
+    // The YouTube home page itself — the personalized feeds view.
     // Cookie-gated like Watch Later and Liked: YouTube serves logged-out
     // visitors an empty home page, so it syncs through cookies_browser.
     HomeItem {
-        key: "F",
-        title: "My Feeds",
+        key: "f",
+        title: "Feeds",
         action: HomeAction::Remote {
-            title: "My Feeds",
+            title: "Feeds",
             url: "https://www.youtube.com/",
             auth: true,
         },
@@ -411,21 +411,21 @@ pub const HOME_ITEMS: &[HomeItem] = &[
         hidden: false,
     },
     HomeItem {
-        key: "S",
+        key: "s",
         title: "Saved videos",
         action: HomeAction::Saved,
         hidden: false,
     },
     HomeItem {
-        key: "H",
+        key: "h",
         title: "History",
         action: HomeAction::History,
         hidden: false,
     },
-    // Cookie-path subscriptions stay a shortcut (`f`) and are restorable,
+    // Cookie-path subscriptions stay a shortcut (`u`) and are restorable,
     // but are not part of the horizontal menu bar.
     HomeItem {
-        key: "f",
+        key: "u",
         title: "Subscriptions",
         action: HomeAction::Remote {
             title: "Subscriptions",
@@ -1152,11 +1152,27 @@ impl App {
     }
 
     /// One key map for both list views (Home and Browse), aligned with the
-    /// ytmtui bindings: Enter/Space play, `m` opens the action menu, `w`/`l`/`s`
-    /// toggle Watch Later / like / save, `d` picks a quality to download,
-    /// `1`-`5` jump to the feeds. The play queue adds `z`/`X`/`Z` everywhere
-    /// and J/K/d/Enter on the queue page itself.
+    /// ytmtui bindings: Enter/Space play, `d` picks a quality to download.
+    /// The home bar's letters jump to the feeds on the Home view; Browse
+    /// keeps the w/l/s toggles and h as vim-left. The play queue adds
+    /// `z`/`X`/`Z` everywhere and J/K/d/Enter on the queue page itself.
     fn handle_list_key(&mut self, key: KeyEvent) {
+        // The home bar owns its lowercase letters on the Home view, where
+        // the bar is drawn: f Feeds · w Watch Later · l Liked videos ·
+        // s Saved videos · h History (`u` reaches the hidden Subscriptions).
+        // Uppercase W / L / S fall through to the toggles and save the
+        // highlighted video; Browse keeps w/l/s toggles and h as vim-left.
+        if self.view == View::Home {
+            if let KeyCode::Char(letter) = key.code {
+                match letter {
+                    'f' | 'w' | 'l' | 's' | 'h' | 'u' => {
+                        let key = letter.to_string();
+                        return self.open_home_item_by_key(&key);
+                    }
+                    _ => {}
+                }
+            }
+        }
         // The queue page owns a few extra keys: J/K reorder the rows, `d`
         // removes one (ytmtui parity), and Enter/Space play the queue from
         // the highlighted video rather than a single one.
@@ -1200,25 +1216,20 @@ impl App {
             }
             KeyCode::Char(' ') => self.play_selected(false),
 
-            // Feed jumps by digit (the home bar shows them, 1. My Feeds
-            // first); the leftover letters F/S/H/f still work. w and l are
-            // toggles now, not jumps.
-            KeyCode::Char(letter @ ('f' | 'F' | 'S' | 'H')) => {
-                self.open_home_item_by_key(&letter.to_string())
-            }
-            KeyCode::Char(digit @ '1'..='5') => {
-                let index = digit as usize - '1' as usize;
-                if let Some(item) = HOME_ITEMS.get(index) {
-                    self.open_home_entry(item);
-                }
+            // Feed jumps on Browse: f/F and uppercase H keep working, plus
+            // `u` for the hidden Subscriptions. w/l/s stay toggles here;
+            // uppercase S is the save toggle, not a jump.
+            KeyCode::Char(letter @ ('f' | 'F' | 'H' | 'u' | 'U')) => {
+                let key = letter.to_ascii_lowercase().to_string();
+                self.open_home_item_by_key(&key)
             }
 
-            // Library toggles on the highlighted video: w Watch Later (press
-            // again to unsave), l like/unlike, s save/unsave (a is an alias;
-            // uppercase W/L match the old keys), r removes from Saved.
+            // Library toggles on the highlighted video: W Watch Later (press
+            // again to unsave), L like/unlike, S save/unsave (a is an alias;
+            // lowercase w/l/s match the old keys).
             KeyCode::Char('w' | 'W') => self.toggle_watch_later_selected(),
             KeyCode::Char('l' | 'L') => self.toggle_like_selected(),
-            KeyCode::Char('a' | 's') => self.toggle_selected_saved(),
+            KeyCode::Char('a' | 's' | 'S') => self.toggle_selected_saved(),
             KeyCode::Char('r') => self.remove_selected_saved(),
 
             // The rest of the video actions.
@@ -2258,6 +2269,75 @@ mod tests {
         app.handle_key(key(KeyCode::Char('b')));
         assert_eq!(app.feed.kind, FeedKind::Search);
         assert!(app.stack.is_empty());
+    }
+
+    #[test]
+    fn home_bar_letters_jump_to_their_feeds() {
+        let mut app = app();
+        assert_eq!(app.view, View::Home);
+
+        app.handle_key(key(KeyCode::Char('w')));
+        assert_eq!(app.feed.source, "https://www.youtube.com/playlist?list=WL");
+
+        app.handle_key(key(KeyCode::Char('l')));
+        assert_eq!(app.feed.source, "https://www.youtube.com/playlist?list=LL");
+
+        app.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(app.feed.source, "utui://saved");
+
+        app.handle_key(key(KeyCode::Char('h')));
+        assert_eq!(app.feed.source, "utui://history");
+
+        app.handle_key(key(KeyCode::Char('f')));
+        assert_eq!(app.feed.source, "https://www.youtube.com/");
+    }
+
+    #[test]
+    fn browse_keeps_the_letter_toggles_and_drops_the_digits() {
+        let mut app = app();
+        app.view = View::Browse;
+        app.feed = search_feed();
+        app.table_state.select(Some(0));
+
+        // w still toggles Watch Later on a Browse list, not a feed jump.
+        app.handle_key(key(KeyCode::Char('w')));
+        assert!(app.store.is_watch_later("v0"));
+
+        // S saves the highlighted video (it no longer jumps to the feed).
+        app.handle_key(key(KeyCode::Char('S')));
+        assert!(app.store.saved.iter().any(|video| video.id == "v0"));
+        assert_eq!(app.feed.kind, FeedKind::Search, "S must not navigate away");
+
+        // W toggles the watch-later flag back off.
+        app.handle_key(key(KeyCode::Char('W')));
+        assert!(!app.store.is_watch_later("v0"));
+
+        // The number keys are gone: digits do nothing.
+        let source = app.feed.source.clone();
+        app.handle_key(key(KeyCode::Char('3')));
+        assert_eq!(app.feed.source, source);
+
+        // Uppercase H still jumps to History.
+        app.handle_key(key(KeyCode::Char('H')));
+        assert_eq!(app.feed.source, "utui://history");
+    }
+
+    #[test]
+    fn home_uppercase_letters_save_the_highlighted_video() {
+        let mut app = app();
+        app.feed = search_feed();
+        app.table_state.select(Some(0));
+
+        // Uppercase W / S act on the highlighted video even on Home.
+        app.handle_key(key(KeyCode::Char('W')));
+        assert!(app.store.is_watch_later("v0"));
+
+        app.handle_key(key(KeyCode::Char('S')));
+        assert!(app.store.saved.iter().any(|video| video.id == "v0"));
+
+        // Lowercase letters still jump to their feeds.
+        app.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(app.feed.source, "utui://saved");
     }
 
     #[test]

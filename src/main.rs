@@ -203,13 +203,9 @@ async fn run_tui(app: &mut App) -> Result<()> {
     app.set_picker(thumb::picker());
     // Fetch the signed-in account name in the background for the header.
     if let Some(browser) = app.config.cookies_browser.clone() {
-        let script = app.paths.cache_dir.join("sync.py");
         let tx = tx.clone();
         tokio::spawn(async move {
-            if sync::prepare_script(&script).is_err() {
-                return;
-            }
-            let name = sync::account_name(&browser, &script).await;
+            let name = sync::account_name(&browser).await;
             let _ = tx.send(Msg::AccountName(name));
         });
     }
@@ -319,32 +315,27 @@ async fn run_tui(app: &mut App) -> Result<()> {
                         Err(error) => app.toast_error(error.to_string()),
                     },
                     Effect::Sync { video, action } => {
-                        let script = app.paths.cache_dir.join("sync.py");
-                        if let Err(error) = sync::prepare_script(&script) {
-                            app.toast_error(error.to_string());
-                        } else {
-                            if let Some(handle) = active_sync.take() {
-                                handle.abort();
-                            }
-                            let browser = app.config.cookies_browser.clone().unwrap_or_default();
-                            let tx = tx.clone();
-                            active_sync = Some(tokio::spawn(async move {
-                                let outcome = sync::run(&action, &browser, &script)
-                                    .await
-                                    .map_err(|error| error.to_string());
-                                let (ok, message) = match outcome {
-                                    Ok(summary) => (true, summary),
-                                    Err(message) => (false, message),
-                                };
-                                let context = util::truncate(&video.title, 40);
-                                let _ = tx.send(Msg::SyncDone {
-                                    video_id: video.id.clone(),
-                                    action,
-                                    ok,
-                                    message: format!("{context}: {message}"),
-                                });
-                            }));
+                        if let Some(handle) = active_sync.take() {
+                            handle.abort();
                         }
+                        let browser = app.config.cookies_browser.clone().unwrap_or_default();
+                        let tx = tx.clone();
+                        active_sync = Some(tokio::spawn(async move {
+                            let outcome = sync::run(&action, &browser)
+                                .await
+                                .map_err(|error| error.to_string());
+                            let (ok, message) = match outcome {
+                                Ok(summary) => (true, summary),
+                                Err(message) => (false, message),
+                            };
+                            let context = util::truncate(&video.title, 40);
+                            let _ = tx.send(Msg::SyncDone {
+                                video_id: video.id.clone(),
+                                action,
+                                ok,
+                                message: format!("{context}: {message}"),
+                            });
+                        }));
                     }
                 }
                 // Effects may have torn down and rebuilt the terminal

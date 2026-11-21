@@ -17,6 +17,7 @@ directories = "5"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 ratatui = "0.29"
 ratatui-image = { version = "9", default-features = false, features = ["crossterm"] }
+ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

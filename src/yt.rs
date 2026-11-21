@@ -6,6 +6,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
 
+/// How many view-count lookups one fetch may make, how many run at once,
+/// and how long they may take before the missing counts stay unknown.
+const VIEW_FILL_MAX: usize = 60;
+const VIEW_FILL_CONCURRENCY: usize = 8;
+const VIEW_FILL_BUDGET: Duration = Duration::from_secs(12);
+/// The WEB client version the player endpoint expects.
+const INNERTUBE_CLIENT: &str = "2.20241126.01.00";
+
 pub const DEFAULT_SEARCH_SP: &str = "EgIQAQ%253D%253D";
 pub const FILTER_HELP: &[(&str, &str)] = &[
     (":hour", "last hour"),
@@ -268,7 +276,12 @@ async fn fetch_uncached(spec: &FetchSpec) -> Result<FeedData> {
     }
 
     let root: Value = serde_json::from_str(&stdout).context("yt-dlp returned invalid JSON")?;
-    let items = extract_items(&root, spec.limit);
+    let mut items = extract_items(&root, spec.limit);
+    // Watch Later and Liked hide the views column, so there is nothing to
+    // fill there.
+    if !spec.url.contains("list=WL") && !spec.url.contains("list=LL") {
+        fill_view_counts(&mut items).await;
+    }
     let mut title = root
         .get("title")
         .and_then(Value::as_str)
@@ -336,6 +349,96 @@ fn extract_items(root: &Value, limit: usize) -> Vec<Video> {
         }
     }
     items
+}
+
+/// The items whose view count needs a lookup, capped so a page can never
+/// stall the fetch.
+fn missing_view_ids(items: &[Video]) -> Vec<(usize, String)> {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, video)| video.view_count.is_none())
+        .map(|(index, video)| (index, video.id.clone()))
+        .take(VIEW_FILL_MAX)
+        .collect()
+}
+
+/// One shared HTTP client for the player endpoint.
+fn player_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent("Mozilla/5.0 (X11; Linux x86_64)")
+                .timeout(Duration::from_secs(6))
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+/// One YouTube player call. `videoDetails.viewCount` carries the view count;
+/// public videos need no cookies.
+async fn player_views(client: &reqwest::Client, id: &str) -> Option<u64> {
+    let body = serde_json::json!({
+        "context": { "client": {
+            "clientName": "WEB",
+            "clientVersion": INNERTUBE_CLIENT,
+            "hl": "en",
+        }},
+        "videoId": id,
+    });
+    let response = client
+        .post("https://www.youtube.com/youtubei/v1/player")
+        .header("Content-Type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .ok()?;
+    let text = response.text().await.ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    value
+        .get("videoDetails")?
+        .get("viewCount")?
+        .as_str()?
+        .parse()
+        .ok()
+}
+
+/// Flat playlist extraction never reports view counts, so the home feed and
+/// playlist pages arrive with none. Ask the player endpoint for just the
+/// missing ones — a few at once, within a short budget — and leave the rest
+/// unknown if the network gives up.
+async fn fill_view_counts(items: &mut [Video]) {
+    let missing = missing_view_ids(items);
+    if missing.is_empty() {
+        return;
+    }
+    let Some(client) = player_client() else {
+        return;
+    };
+
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(VIEW_FILL_CONCURRENCY));
+    let mut tasks = tokio::task::JoinSet::new();
+    for (index, id) in missing {
+        let permits = permits.clone();
+        tasks.spawn(async move {
+            let _permit = permits.acquire_owned().await.ok()?;
+            let views = player_views(client, &id).await?;
+            Some((index, views))
+        });
+    }
+
+    let drain = async {
+        while let Some(result) = tasks.join_next().await {
+            if let Ok(Some((index, views))) = result {
+                if let Some(video) = items.get_mut(index) {
+                    video.view_count = Some(views);
+                }
+            }
+        }
+    };
+    let _ = tokio::time::timeout(VIEW_FILL_BUDGET, drain).await;
 }
 
 fn parse_video(
@@ -615,6 +718,36 @@ mod tests {
         let plan = parse_search(":today");
         assert!(plan.term.is_empty());
         assert_eq!(plan.filter.as_deref(), Some("today"));
+    }
+
+    #[test]
+    fn missing_view_ids_only_picks_videos_without_counts() {
+        let items = vec![
+            Video {
+                id: "a".into(),
+                view_count: Some(10),
+                ..Video::default()
+            },
+            Video {
+                id: "b".into(),
+                view_count: None,
+                ..Video::default()
+            },
+            Video {
+                id: "c".into(),
+                view_count: Some(20),
+                ..Video::default()
+            },
+            Video {
+                id: "d".into(),
+                view_count: None,
+                ..Video::default()
+            },
+        ];
+        assert_eq!(
+            missing_view_ids(&items),
+            vec![(1, "b".to_string()), (3, "d".to_string())]
+        );
     }
 
     #[test]

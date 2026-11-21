@@ -17,7 +17,7 @@ use std::time::Instant;
 
 /// The decorative underline motif under the search input.
 const TOP_RULE: &str =
-    "°𝄞·──────°,─────────｡“─────────────˚｡────────────˳◜───────────｡`──────────°,──────────,'─────────`,────────.`───────',──────⸝'─────`.────.ᐣ───ᐟ.──.ᐟ─~";
+    ".▷'────°,───────｡“─────────────˚｡────────────˳◜───────────｡`──────────°,──────────,'─────────`,────────.`───────',──────⸝'─────`.────.ᐣ───ᐟ.──.ᐟ─~";
 
 /// Decorative rule provided by the user, rendered flipped (reversed)
 /// just above the keybind guide.
@@ -63,6 +63,10 @@ fn draw_home(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
     draw_feed_content(frame, sections[1], app, now);
 }
 
+/// The marks between the bar entries, echoing the decorative rules:
+/// "f Feeds ,' w Watch Later `. l Liked videos ,` s Saved videos `, h History".
+const BAR_MARKS: [&str; 4] = [",'", "`.", ",`", "`,"];
+
 /// One compact line of feed shortcuts; the selected entry is highlighted in
 /// the accent color.
 fn draw_home_menu(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -70,16 +74,13 @@ fn draw_home_menu(frame: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
-    // "1. My Feeds  ·  2. Watch Later  ·  …" on wide rows; narrow rows
-    // drop to single-space separators so all five digits still fit.
-    let separator = if area.width < 92 { " · " } else { "  ·  " };
-
     let items: Vec<&HomeItem> = visible_home_items().collect();
     let mut spans: Vec<Span<'static>> = Vec::new();
     for (index, item) in items.iter().enumerate() {
         if index > 0 {
+            let mark = BAR_MARKS[(index - 1) % BAR_MARKS.len()];
             spans.push(Span::styled(
-                separator,
+                format!(" {mark} "),
                 Style::default().fg(app.theme.muted),
             ));
         }
@@ -98,11 +99,10 @@ fn draw_home_menu(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             Style::default().fg(app.theme.text)
         };
-        // The bar shows the digit that jumps to each feed — w/l became
-        // toggles, so the letters no longer all work as shortcuts. The
-        // digit carries the dot ("1.") and the separator owns the padding,
-        // so "·" sits in exactly two spaces on both sides.
-        spans.push(Span::styled(format!("{}.", index + 1), key_style));
+        // The bar shows the letter that jumps to each feed on this view.
+        // The letter carries the space ("f Feeds") and the separator owns
+        // the padding, so each mark sits in one space on both sides.
+        spans.push(Span::styled(item.key.to_string(), key_style));
         spans.push(Span::styled(format!(" {}", item.title), title_style));
     }
     frame.render_widget(
@@ -408,14 +408,14 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
     // pinned to the right with its keys picked out in the accent.
     let hints: Vec<(&str, &str)> = vec![
         ("enter", "play"),
-        ("w", "watch later"),
+        ("W", "watch later"),
         ("d", "download"),
         ("c", "channel"),
         ("r", "refresh"),
         ("esc", "back"),
-        ("s", "save"),
-        ("l", "like"),
-        ("1-5", "feeds"),
+        ("S", "save"),
+        ("L", "like"),
+        ("f", "feeds"),
         ("/", "search"),
         ("q", "quit"),
     ];
@@ -503,20 +503,15 @@ fn draw_overlay(frame: &mut Frame, area: Rect, app: &App, overlay: &Overlay) {
     }
 }
 
-/// The `d` quality picker: a right-side panel (over the preview pane) listing
-/// the offered qualities; Enter downloads the highlighted one.
+/// The `d` quality picker: a centered panel listing the offered qualities;
+/// Enter downloads the highlighted one.
 fn draw_quality(frame: &mut Frame, area: Rect, app: &App, index: usize) {
     if area.width < 20 || area.height < 4 {
         return;
     }
     let width = (area.width / 4).clamp(22, 34);
     let height = (QUALITIES.len() as u16 + 3).min(area.height.saturating_sub(1));
-    let rect = Rect::new(
-        area.right().saturating_sub(width),
-        area.y + (area.height.saturating_sub(height)) / 2,
-        width,
-        height,
-    );
+    let rect = centered(area, width, height);
     frame.render_widget(Clear, rect);
 
     let sections = Layout::vertical([
@@ -675,16 +670,21 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
         section("feeds", &app.theme),
         hint_line(
             &[
-                ("1", "my feeds"),
-                ("2", "watch later"),
-                ("3", "liked"),
-                ("4", "saved"),
-                ("5", "history"),
+                ("f", "feeds"),
+                ("w", "watch later"),
+                ("l", "liked"),
+                ("s", "saved"),
+                ("h", "history"),
+                ("u", "subscriptions"),
             ],
             &app.theme,
         ),
         Line::from(Span::styled(
-            "letters F S H f still jump to my feeds · saved · history · subs",
+            "lowercase bar letters jump to feeds on the home view",
+            Style::default().fg(app.theme.muted),
+        )),
+        Line::from(Span::styled(
+            "W L S save the highlighted video: watch later · liked · saved",
             Style::default().fg(app.theme.muted),
         )),
         Line::from(""),
@@ -693,10 +693,10 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
             &[
                 ("j/k/n/p", "move"),
                 ("enter/space", "play"),
-                ("s", "save/unsave"),
+                ("S", "save/unsave"),
                 ("r", "remove saved"),
-                ("l", "like/unlike"),
-                ("w", "watch later"),
+                ("L", "like/unlike"),
+                ("W", "watch later"),
                 ("d", "pick quality"),
                 ("c", "channel"),
                 ("R", "refresh"),
@@ -731,7 +731,7 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
         Line::from(""),
         section("account", &app.theme),
         Line::from(Span::styled(
-            "l and w write real likes / Watch Later to your YouTube",
+            "L and W write real likes / Watch Later to your YouTube",
             Style::default().fg(app.theme.muted),
         )),
         Line::from(Span::styled(
@@ -861,6 +861,57 @@ mod tests {
             .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
             .map(|(x, y)| buffer[(x, y)].symbol())
             .collect()
+    }
+
+    #[test]
+    fn quality_picker_opens_centered() {
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = app();
+        app.view = View::Browse;
+        app.feed = Feed {
+            title: "Search · rust".into(),
+            source: "https://example.com".into(),
+            kind: FeedKind::Search,
+            subtitle: "SEARCH  ·  1 RESULTS".into(),
+            items: vec![Video {
+                id: "abc".into(),
+                title: "A video".into(),
+                ..Video::default()
+            }],
+            notice: None,
+            auth: false,
+            fetched_at: 0,
+        };
+        app.table_state.select(Some(0));
+        app.overlay = Some(Overlay::Quality { index: 0 });
+
+        terminal
+            .draw(|frame| draw(frame, &mut app, Instant::now()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+
+        // The "quality ·" title starts on the panel's left edge.
+        let mut start = None;
+        for y in 0..buffer.area.height {
+            let row: String = (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            if let Some(index) = row.find("quality") {
+                start = Some(index);
+                break;
+            }
+        }
+        let start = start.expect("quality picker not drawn");
+
+        // The panel is centered, not flush against the right edge: its left
+        // edge sits at (width - panel_width) / 2.
+        let panel_width = ((buffer.area.width / 4).clamp(22, 34)) as i32;
+        let expected = (buffer.area.width as i32 - panel_width) / 2;
+        assert_eq!(
+            start as i32, expected,
+            "picker not centered: starts at {start}, expected {expected}"
+        );
     }
 
     #[test]
@@ -1088,6 +1139,32 @@ mod tests {
             .unwrap();
         let all = screen_text(&terminal);
         assert!(all.contains("123.5K"), "other feeds keep views: {all}");
+    }
+
+    #[test]
+    fn home_bar_shows_letter_keys_not_numbers() {
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = app();
+        app.view = View::Home;
+
+        terminal
+            .draw(|frame| draw(frame, &mut app, Instant::now()))
+            .unwrap();
+        let all = screen_text(&terminal);
+        assert!(all.contains("f Feeds"), "{all}");
+        assert!(all.contains("w Watch Later"), "{all}");
+        assert!(all.contains("l Liked videos"), "{all}");
+        assert!(all.contains("s Saved videos"), "{all}");
+        assert!(all.contains("h History"), "{all}");
+        // The marks between entries echo the decorative rules.
+        assert!(
+            all.contains(
+                "f Feeds ,' w Watch Later `. l Liked videos ,` s Saved videos `, h History"
+            ),
+            "{all}"
+        );
+        assert!(!all.contains("1."), "numbers must be gone: {all}");
     }
 
     #[test]

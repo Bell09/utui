@@ -117,24 +117,19 @@ struct Found {
 }
 
 pub async fn run(paths: &Paths, mut config: Config, options: Options) -> Result<()> {
-    let script = paths.cache_dir.join("sync.py");
     if options.status {
-        return print_status(paths, &config, &script).await;
+        return print_status(paths, &config).await;
     }
 
     let interactive = io::stdin().is_terminal();
     println!("utui setup — YouTube sign-in");
     println!();
 
-    // The helper backs both the offline scan and the sign-in re-check, so
-    // materialize it before any browser resolution happens.
-    sync::prepare_script(&script)?;
-
     let (browser, mut session) = match options.browser.as_deref() {
         Some(raw) => {
             let spec = normalize_spec(raw);
             validate_spec(&spec)?;
-            let session = check_session(&spec, &script).await;
+            let session = check_session(&spec).await;
             (spec, session)
         }
         None => {
@@ -144,7 +139,7 @@ pub async fn run(paths: &Paths, mut config: Config, options: Options) -> Result<
                      `--browser <name>` to configure directly, or `--status` to check."
                 );
             }
-            prompt_browser(&config, &script).await?
+            prompt_browser(&config).await?
         }
     };
     println!("  browser   {browser}");
@@ -168,7 +163,7 @@ pub async fn run(paths: &Paths, mut config: Config, options: Options) -> Result<
                 }
                 open_signin();
                 read_line("Press Enter once you are signed in to re-check ")?;
-                session = check_session(&browser, &script).await;
+                session = check_session(&browser).await;
             }
         }
     }
@@ -238,15 +233,15 @@ pub async fn run(paths: &Paths, mut config: Config, options: Options) -> Result<
 
     println!();
     println!("Restart Utui to pick it up. Cookie feeds unlock right away:");
-    println!("  1. My Feeds · 2. Watch Later · 3. Liked videos · f. Subscriptions");
+    println!("  f Feeds · w Watch Later · l Liked videos · s Saved videos · h History");
     if account_sync {
-        println!("  l / w like or queue any video straight to your account");
+        println!("  L / W like or queue any video straight to your account");
     }
     Ok(())
 }
 
 /// `utui setup --status`: everything known without changing anything.
-async fn print_status(paths: &Paths, config: &Config, script: &Path) -> Result<()> {
+async fn print_status(paths: &Paths, config: &Config) -> Result<()> {
     println!("utui — YouTube sign-in status");
     println!("  config file     {}", paths.config_file().display());
     match &config.cookies_browser {
@@ -258,8 +253,7 @@ async fn print_status(paths: &Paths, config: &Config, script: &Path) -> Result<(
         if config.account_sync { "on" } else { "off" }
     );
     if let Some(browser) = &config.cookies_browser {
-        sync::prepare_script(script)?;
-        match check_session(browser, script).await {
+        match check_session(browser).await {
             Session::SignedIn => println!("  session         ✓ signed in to YouTube via {browser}"),
             Session::SignedOut(detail) => {
                 println!("  session         ✗ {detail}");
@@ -285,10 +279,8 @@ async fn probe(browser: &str) -> Result<usize> {
 }
 
 /// Offline session check that never fails: read errors classify as `Unknown`.
-async fn check_session(browser: &str, script: &Path) -> Session {
-    sync::session_check(browser, script)
-        .await
-        .unwrap_or_else(|error| Session::Unknown(error.to_string()))
+async fn check_session(browser: &str) -> Session {
+    sync::session_check(browser).await
 }
 
 /// The interactive browser menu: detect every browser yt-dlp can read,
@@ -296,7 +288,7 @@ async fn check_session(browser: &str, script: &Path) -> Session {
 /// YouTube session, then let the user pick — a number, or any spec yt-dlp
 /// accepts. Returns the chosen browser together with its scanned session
 /// (or a fresh check for a browser that was never scanned).
-async fn prompt_browser(config: &Config, script: &Path) -> Result<(String, Session)> {
+async fn prompt_browser(config: &Config) -> Result<(String, Session)> {
     println!("Utui signs in through your browser's cookie jar — yt-dlp reads it,");
     println!("Utui never stores cookies itself.");
     println!();
@@ -312,7 +304,7 @@ async fn prompt_browser(config: &Config, script: &Path) -> Result<(String, Sessi
         println!();
     }
     for candidate in present.iter_mut().filter(|f| f.has_profile) {
-        candidate.session = Some(check_session(candidate.spec, script).await);
+        candidate.session = Some(check_session(candidate.spec).await);
     }
 
     let default = default_choice(&present, config.cookies_browser.as_deref());
@@ -353,7 +345,7 @@ async fn prompt_browser(config: &Config, script: &Path) -> Result<(String, Sessi
                     .and_then(|candidate| candidate.session.clone());
                 let session = match scanned {
                     Some(session) => session,
-                    None => check_session(&spec, script).await,
+                    None => check_session(&spec).await,
                 };
                 return Ok((spec, session));
             }
