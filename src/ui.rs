@@ -38,7 +38,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: Instant) {
         Constraint::Length(1), // decorative rule
         Constraint::Min(0),    // list + preview (feed bar menu on top row)
         Constraint::Length(1), // flipped decorative rule
-        Constraint::Length(1), // status (left) + keybind guide (right)
+        Constraint::Length(1), // status message (left) + keybind guide (right)
     ])
     .split(area);
 
@@ -140,20 +140,22 @@ fn duration_views_width(spans: &[Span]) -> usize {
 /// "19:56 ~ 964.9K" — duration and view count in one field, with the separator
 /// tilde picked out in white. Feeds without view counts, and videos whose count
 /// failed to resolve, show the duration alone.
-fn duration_views_spans(video: &Video, with_views: bool, theme: &Theme) -> Vec<Span<'static>> {
+fn duration_views_spans(
+    video: &Video,
+    with_views: bool,
+    text: Style,
+    tilde: Style,
+) -> Vec<Span<'static>> {
     let duration = format_duration(video.duration);
     match (with_views, video.view_count) {
         (true, Some(_)) => vec![
-            Span::styled(duration, Style::default().fg(theme.brand)),
+            Span::styled(duration, text),
             Span::raw(" "),
-            Span::styled("~", Style::default().fg(Color::White)),
+            Span::styled("~", tilde),
             Span::raw(" "),
-            Span::styled(
-                format_views(video.view_count),
-                Style::default().fg(theme.brand),
-            ),
+            Span::styled(format_views(video.view_count), text),
         ],
-        _ => vec![Span::styled(duration, Style::default().fg(theme.brand))],
+        _ => vec![Span::styled(duration, text)],
     }
 }
 
@@ -176,6 +178,7 @@ fn draw_list(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
                     .fg(app.theme.accent)
                     .add_modifier(Modifier::BOLD),
             ),
+            Span::styled("  n next · p prev", Style::default().fg(app.theme.muted)),
         ]);
         frame.render_widget(Paragraph::new(banner), rows[0]);
         rows[1]
@@ -210,12 +213,26 @@ fn draw_list(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
     // duration alone. The column is sized to the widest entry in the feed so
     // the title keeps as much room as possible.
     let show_views = area.width >= 58 && !app.feed_hides_view_counts();
-    let meta_for = |video: &Video| duration_views_spans(video, show_views, &app.theme);
+    let selected = app.table_state.selected();
+    let spans_for = |video: &Video, is_selected: bool| {
+        // On the selected row the text inherits the highlight colours, as in
+        // utmusix; other rows keep the key colour from the status guide.
+        if is_selected {
+            duration_views_spans(video, show_views, Style::default(), Style::default())
+        } else {
+            duration_views_spans(
+                video,
+                show_views,
+                Style::default().fg(app.theme.accent),
+                Style::default().fg(Color::White),
+            )
+        }
+    };
     let meta_width = app
         .feed
         .items
         .iter()
-        .map(|video| duration_views_width(&meta_for(video)))
+        .map(|video| duration_views_width(&spans_for(video, false)))
         .max()
         .unwrap_or(7)
         .max(7) as u16;
@@ -236,30 +253,57 @@ fn draw_list(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
         .iter()
         .enumerate()
         .map(|(index, video)| {
+            let is_selected = selected == Some(index);
+            // Everything on the highlighted row leaves its foreground unset
+            // so it inherits the bar's text colour, utmusix-style.
+            let plain = || {
+                if is_selected {
+                    Style::default()
+                } else {
+                    Style::default().fg(app.theme.accent2)
+                }
+            };
+            let badge = |text: &'static str, color: Color| {
+                Span::styled(
+                    text,
+                    if is_selected {
+                        Style::default()
+                    } else {
+                        Style::default().fg(color)
+                    },
+                )
+            };
             let mut title_spans = vec![Span::styled(
                 truncate(&video.title, title_width.max(8)),
-                Style::default().fg(app.theme.brand),
+                plain(),
             )];
             if video.is_live() {
-                title_spans.push(Span::styled(" live", Style::default().fg(app.theme.error)));
+                title_spans.push(badge(" live", app.theme.error));
             }
             if app.store.is_liked(&video.id) {
-                title_spans.push(Span::styled(" ♥", Style::default().fg(app.theme.error)));
+                title_spans.push(badge(" ♥", app.theme.error));
             }
             if app.store.is_watch_later(&video.id) {
-                title_spans.push(Span::styled(" »", Style::default().fg(app.theme.warn)));
+                title_spans.push(badge(" »", app.theme.warn));
             }
             if app.store.is_saved(&video.id) {
-                title_spans.push(Span::styled(" ·", Style::default().fg(app.theme.accent)));
+                title_spans.push(badge(" ·", app.theme.accent));
             }
 
             let cells = vec![
                 Cell::from(Span::styled(
                     format!("{:width$}", page_offset + index + 1, width = number_width),
-                    Style::default().fg(Color::White),
+                    if is_selected {
+                        Style::default()
+                    } else {
+                        Style::default().fg(Color::White)
+                    },
                 )),
                 Cell::from(Line::from(title_spans)),
-                Cell::from(Text::from(Line::from(meta_for(video))).alignment(Alignment::Right)),
+                Cell::from(
+                    Text::from(Line::from(spans_for(video, is_selected)))
+                        .alignment(Alignment::Right),
+                ),
             ];
             Row::new(cells)
         })
@@ -268,7 +312,12 @@ fn draw_list(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
     let table = Table::new(rows, widths)
         .column_spacing(1)
         .highlight_symbol("▌ ")
-        .row_highlight_style(Style::default().add_modifier(Modifier::BOLD));
+        .row_highlight_style(
+            Style::default()
+                .fg(app.theme.selection_fg)
+                .bg(app.theme.selection_bg)
+                .add_modifier(Modifier::BOLD),
+        );
     frame.render_stateful_widget(table, area, &mut app.table_state);
 }
 
@@ -366,35 +415,44 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &mut App, video: &Video) {
     lines.push(Line::from(Span::styled(
         video.title.clone(),
         Style::default()
-            .fg(app.theme.brand)
+            .fg(app.theme.accent2)
             .add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         video.channel.clone(),
-        Style::default().fg(app.theme.muted),
+        Style::default().fg(Color::White),
     )));
     // Watch Later and Liked videos drop the view count from this line too.
     let meta = if app.feed_hides_view_counts() {
-        vec![Span::styled(
-            format!(
-                "{} · {}",
-                format_duration(video.duration),
-                relative_time(video.timestamp)
-            ),
-            Style::default().fg(app.theme.brand),
-        )]
+        let age = relative_time(video.timestamp);
+        let text = if age == "unknown" {
+            format_duration(video.duration)
+        } else {
+            format!("{} · {}", format_duration(video.duration), age)
+        };
+        vec![Span::styled(text, Style::default().fg(app.theme.accent2))]
     } else {
-        duration_views_spans(video, true, &app.theme)
+        duration_views_spans(
+            video,
+            true,
+            Style::default().fg(app.theme.accent2),
+            Style::default().fg(Color::White),
+        )
     };
     lines.push(Line::from(meta));
-    lines.push(Line::from(Span::styled(
-        video
-            .upload_date
-            .clone()
-            .unwrap_or_else(|| format_date(video.timestamp)),
-        Style::default().fg(app.theme.muted),
-    )));
+    // The exact upload date when YouTube supplied one. A missing date is
+    // omitted rather than printed as "unknown".
+    let date = video
+        .upload_date
+        .clone()
+        .unwrap_or_else(|| format_date(video.timestamp));
+    if !date.is_empty() && date != "unknown" {
+        lines.push(Line::from(Span::styled(
+            date,
+            Style::default().fg(app.theme.muted),
+        )));
+    }
 
     if let Some(description) = &video.description {
         lines.push(Line::from(""));
@@ -422,14 +480,15 @@ fn thumbnail_rows(inner: Rect) -> u16 {
 }
 
 fn draw_status(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
-    // ytmtui footer layout: status message on the left, the keybind guide
-    // pinned to the right with its keys picked out in the accent.
-    let hints: Vec<(&str, &str)> = vec![
+    // Message on the left, keybind guide pinned to the right of the same row.
+    let full: Vec<(&str, &str)> = vec![
         ("enter", "play"),
         ("W", "watch later"),
         ("d", "download"),
         ("c", "channel"),
         ("r", "refresh"),
+        ("n", "next page"),
+        ("p", "prev page"),
         ("esc", "back"),
         ("S", "save"),
         ("L", "like"),
@@ -437,9 +496,21 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
         ("/", "search"),
         ("q", "quit"),
     ];
-    let (guide, guide_w) = guide_line(&hints, " · ", &app.theme);
-    // When the guide does not fit beside the message it takes the whole
-    // row, so the keys are never squeezed into nothing.
+    let compact: Vec<(&str, &str)> = vec![
+        ("enter", "play"),
+        ("n", "next"),
+        ("p", "prev"),
+        ("/", "search"),
+        ("q", "quit"),
+    ];
+    // Leave room for the status message before picking the guide.
+    let available = usize::from(area.width).saturating_sub(24);
+    let full_width = guide_line(&full, " · ", &app.theme).1;
+    let (guide, guide_w) = if full_width <= available {
+        guide_line(&full, " · ", &app.theme)
+    } else {
+        guide_line(&compact, " · ", &app.theme)
+    };
     let guide_width = if guide_w < usize::from(area.width) {
         guide_w as u16 + 1
     } else {
@@ -448,7 +519,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
     let chunks =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(guide_width)]).split(area);
 
-    // Message left: live search guidance while the search row is focused,
+    // Message: live search guidance while the search row is focused,
     // otherwise toast → download → fetch spinner → library counts.
     let left = if let Some(Overlay::Search(input)) = &app.overlay {
         let hint = if crate::app::App::looks_like_url(&input.value) {
@@ -557,10 +628,15 @@ fn draw_quality(frame: &mut Frame, area: Rect, app: &App, index: usize) {
 
     let items: Vec<ListItem> = QUALITIES
         .iter()
-        .map(|&(label, _)| {
+        .enumerate()
+        .map(|(i, &(label, _))| {
             ListItem::new(Line::from(Span::styled(
                 label,
-                Style::default().fg(app.theme.text),
+                if i == index {
+                    Style::default()
+                } else {
+                    Style::default().fg(app.theme.text)
+                },
             )))
         })
         .collect();
@@ -568,7 +644,8 @@ fn draw_quality(frame: &mut Frame, area: Rect, app: &App, index: usize) {
     state.select(Some(index));
     let list = List::new(items).highlight_symbol("▌ ").highlight_style(
         Style::default()
-            .fg(app.theme.accent)
+            .fg(app.theme.selection_fg)
+            .bg(app.theme.selection_bg)
             .add_modifier(Modifier::BOLD),
     );
     frame.render_stateful_widget(list, sections[1], &mut state);
@@ -709,7 +786,8 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
         section("list", &app.theme),
         hint_line(
             &[
-                ("j/k/n/p", "move"),
+                ("j/k", "move"),
+                ("n/p", "next/previous page"),
                 ("enter/space", "play"),
                 ("S", "save/unsave"),
                 ("r", "remove saved"),

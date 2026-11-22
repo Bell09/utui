@@ -1154,8 +1154,9 @@ impl App {
     /// One key map for both list views (Home and Browse), aligned with the
     /// ytmtui bindings: Enter/Space play, `d` picks a quality to download.
     /// The home bar's letters jump to the feeds on the Home view; Browse
-    /// keeps the w/l/s toggles and h as vim-left. The play queue adds
-    /// `z`/`X`/`Z` everywhere and J/K/d/Enter on the queue page itself.
+    /// keeps the w/l/s toggles and h as vim-left, and `n`/`p` page through
+    /// the remote list in either view. The play queue adds `z`/`X`/`Z` everywhere and
+    /// J/K/d/Enter on the queue page itself.
     fn handle_list_key(&mut self, key: KeyEvent) {
         // The home bar owns its lowercase letters on the Home view, where
         // the bar is drawn: f Feeds · w Watch Later · l Liked videos ·
@@ -1173,6 +1174,20 @@ impl App {
                 }
             }
         }
+        // Page navigation: n/N next, p/P back — the keyboard twin of yt-x's
+        // Next/Previous. Feeds are shown on both views (the Home bar sits on
+        // top of the list), so paging works in either one.
+        match key.code {
+            KeyCode::Char('n' | 'N') => {
+                self.page_feed(true);
+                return;
+            }
+            KeyCode::Char('p' | 'P') => {
+                self.page_feed(false);
+                return;
+            }
+            _ => {}
+        }
         // The queue page owns a few extra keys: J/K reorder the rows, `d`
         // removes one (ytmtui parity), and Enter/Space play the queue from
         // the highlighted video rather than a single one.
@@ -1187,7 +1202,8 @@ impl App {
             }
         }
         match key.code {
-            // Navigation: arrows, j/k, n/p (next/previous), g/G, paging.
+            // Row movement: arrows, j/k/h, g/G and PageUp/PageDown.
+            // n/p page through the feed (handled above).
             KeyCode::Up | KeyCode::Left | KeyCode::Char('k' | 'h' | 'p') => {
                 self.move_selection(-1);
             }
@@ -1646,7 +1662,7 @@ impl App {
         self.pending_fetch = Some(spec);
     }
 
-    /// Move one page through the current remote list: `N` forward, `P` back —
+    /// Move one page through the current remote list: `n` forward, `p` back —
     /// the keyboard twin of yt-x's Next/Previous menu entries. Local lists
     /// (Saved, History, Queue) hold everything at once and never page.
     pub fn page_feed(&mut self, forward: bool) {
@@ -2169,6 +2185,29 @@ mod tests {
         assert_eq!(app.feed_page, 2);
         let spec = app.pending_fetch.take().expect("back-page fetch queued");
         assert_eq!(spec.page, 2);
+    }
+
+    #[test]
+    fn n_key_pages_forward_and_p_key_back() {
+        // The feed list is shown on both views: Home keeps its bar above it.
+        for view in [View::Home, View::Browse] {
+            let mut app = app();
+            app.config.cookies_browser = Some("firefox".into());
+            app.feed = watch_later_feed();
+            app.view = view;
+
+            app.handle_key(key(KeyCode::Char('n')));
+            assert_eq!(app.feed_page, 2, "n must page on {view:?}");
+            let spec = app.pending_fetch.take().expect("n queued a page-2 fetch");
+            assert_eq!(spec.page, 2);
+            assert_eq!(spec.limit, 50);
+
+            app.loading = false;
+            app.handle_key(key(KeyCode::Char('p')));
+            assert_eq!(app.feed_page, 1);
+            let spec = app.pending_fetch.take().expect("p queued a page-1 fetch");
+            assert_eq!(spec.page, 1);
+        }
     }
 
     #[test]

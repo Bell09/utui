@@ -9,7 +9,8 @@
 //!
 //! There is deliberately no background mapping — the frame never paints a
 //! background, so the terminal's own surface (transparency, blur) shows
-//! through.
+//! through. The one exception is the selected row: its fill comes from the
+//! palette so the cursor reads like a solid bar, utmusix-style.
 
 use ratatui::style::Color;
 use serde_json::{Map, Value};
@@ -26,6 +27,9 @@ pub const DEFAULT_ACCENT: Color = Color::Cyan;
 pub const DEFAULT_SUCCESS: Color = Color::Green;
 pub const DEFAULT_WARN: Color = Color::Yellow;
 pub const DEFAULT_ERROR: Color = Color::Red;
+/// Selected row: dark text on the accent fill, the utmusix cursor look.
+pub const DEFAULT_SELECTION_FG: Color = Color::Black;
+pub const DEFAULT_SELECTION_BG: Color = DEFAULT_ACCENT;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
@@ -45,6 +49,10 @@ pub struct Theme {
     pub warn: Color,
     /// Errors (color1).
     pub error: Color,
+    /// Text on the selected row (color0, the palette background).
+    pub selection_fg: Color,
+    /// Fill behind the selected row (color4, the primary accent).
+    pub selection_bg: Color,
 }
 
 impl Default for Theme {
@@ -58,6 +66,8 @@ impl Default for Theme {
             success: DEFAULT_SUCCESS,
             warn: DEFAULT_WARN,
             error: DEFAULT_ERROR,
+            selection_fg: DEFAULT_SELECTION_FG,
+            selection_bg: DEFAULT_SELECTION_BG,
         }
     }
 }
@@ -102,9 +112,8 @@ impl Theme {
         load_file(path).map(Self::from_palette)
     }
 
-    /// Map a 16-colour palette onto the semantic roles. colour0 is unused
-    /// (there is no background paint); colour5 and colour14 currently have
-    /// no role either.
+    /// Map a 16-colour palette onto the semantic roles. colour0 fills the
+    /// selected row; colour5 and colour14 currently have no role either.
     fn from_palette(p: [Color; 16]) -> Self {
         Self {
             text: p[7],
@@ -115,6 +124,8 @@ impl Theme {
             success: p[2],
             warn: p[3],
             error: p[1],
+            selection_fg: p[0],
+            selection_bg: p[4],
         }
     }
 }
@@ -607,6 +618,8 @@ mod tests {
         assert_eq!(theme.success, Color::Rgb(0x52, 0xa4, 0x52));
         assert_eq!(theme.muted, Color::Rgb(0x55, 0x55, 0x55));
         assert_eq!(theme.text, Color::Rgb(0xa9, 0xa9, 0xa9));
+        assert_eq!(theme.selection_bg, theme.accent);
+        assert_eq!(theme.selection_fg, Color::Rgb(0x20, 0x21, 0x24));
     }
 
     #[test]
@@ -667,6 +680,8 @@ mod tests {
         assert_eq!(theme.accent, DEFAULT_ACCENT);
         assert_eq!(theme.accent2, DEFAULT_ACCENT);
         assert_eq!(theme.text, DEFAULT_TEXT);
+        assert_eq!(theme.selection_bg, DEFAULT_ACCENT);
+        assert_eq!(theme.selection_fg, DEFAULT_SELECTION_FG);
     }
 
     #[test]
