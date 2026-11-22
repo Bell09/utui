@@ -50,7 +50,10 @@ const CANDIDATES: &[Candidate] = &[
         spec: "firefox",
         display: "Firefox",
         bins: &["firefox", "firefox-esr"],
-        dirs: &[".mozilla/firefox"],
+        // Firefox puts its profiles in the legacy ~/.mozilla location on most
+        // systems, but distributions that build it with XDG support use
+        // ~/.config/mozilla instead. Both count as "has a profile".
+        dirs: &[".mozilla/firefox", ".config/mozilla/firefox"],
     },
     Candidate {
         spec: "chrome",
@@ -602,6 +605,7 @@ mod tests {
         let home = root.join("home");
         let bin = root.join("bin");
         fs::create_dir_all(home.join(".config/chromium")).unwrap();
+        fs::create_dir_all(home.join(".config/mozilla/firefox")).unwrap();
         fs::create_dir_all(&bin).unwrap();
         fs::write(bin.join("brave-browser"), b"").unwrap();
 
@@ -614,7 +618,10 @@ mod tests {
         };
         assert!(spec("chromium").found, "profile-only browsers count");
         assert!(spec("brave").found, "PATH binaries count");
-        assert!(!spec("firefox").found, "no profile and no binary here");
+        assert!(
+            spec("firefox").found && spec("firefox").has_profile,
+            "XDG-style Firefox profile counts"
+        );
         // Safari is macOS-only and must not leak into other platforms' menus.
         assert!(cfg!(target_os = "macos") || !found.iter().any(|c| c.spec == "safari"));
 

@@ -1407,6 +1407,6 @@ mod tests {
             "{}",
             seen[1]
         );
-        assert!(seen[1].contains(&format!("{CLIENT_FALLBACK_VERSION}")));
+        assert!(seen[1].contains(CLIENT_FALLBACK_VERSION));
     }
 }

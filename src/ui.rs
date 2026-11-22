@@ -132,6 +132,31 @@ fn draw_feed_content(frame: &mut Frame, area: Rect, app: &mut App, now: Instant)
     }
 }
 
+/// Width of the duration/views field, measured from its rendered spans.
+fn duration_views_width(spans: &[Span]) -> usize {
+    spans.iter().map(|span| span.content.chars().count()).sum()
+}
+
+/// "19:56 ~ 964.9K" — duration and view count in one field, with the separator
+/// tilde picked out in white. Feeds without view counts, and videos whose count
+/// failed to resolve, show the duration alone.
+fn duration_views_spans(video: &Video, with_views: bool, theme: &Theme) -> Vec<Span<'static>> {
+    let duration = format_duration(video.duration);
+    match (with_views, video.view_count) {
+        (true, Some(_)) => vec![
+            Span::styled(duration, Style::default().fg(theme.brand)),
+            Span::raw(" "),
+            Span::styled("~", Style::default().fg(Color::White)),
+            Span::raw(" "),
+            Span::styled(
+                format_views(video.view_count),
+                Style::default().fg(theme.brand),
+            ),
+        ],
+        _ => vec![Span::styled(duration, Style::default().fg(theme.brand))],
+    }
+}
+
 fn draw_list(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
     if app.feed.items.is_empty() {
         draw_empty(frame, area, app, now);
@@ -180,23 +205,30 @@ fn draw_list(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
         .len()
         .max(2);
 
-    // Watch Later and Liked videos list entries without view counts, so the
-    // column is hidden for them.
+    // Duration and views share one right-hand column, e.g. "19:56 ~ 964.9K".
+    // Watch Later and Liked feeds have no view counts, so those rows show the
+    // duration alone. The column is sized to the widest entry in the feed so
+    // the title keeps as much room as possible.
     let show_views = area.width >= 58 && !app.feed_hides_view_counts();
-    let mut widths = vec![
+    let meta_for = |video: &Video| duration_views_spans(video, show_views, &app.theme);
+    let meta_width = app
+        .feed
+        .items
+        .iter()
+        .map(|video| duration_views_width(&meta_for(video)))
+        .max()
+        .unwrap_or(7)
+        .max(7) as u16;
+
+    let widths = vec![
         Constraint::Length(number_width as u16),
         Constraint::Fill(1),
-        Constraint::Length(7),
+        Constraint::Length(meta_width),
     ];
-    if show_views {
-        widths.push(Constraint::Length(7));
-    }
 
-    let title_width = area.width.saturating_sub(if show_views {
-        number_width as u16 + 7 + 7 + 5
-    } else {
-        number_width as u16 + 7 + 3
-    }) as usize;
+    let title_width = area
+        .width
+        .saturating_sub(number_width as u16 + meta_width + 4) as usize;
 
     let rows: Vec<Row> = app
         .feed
@@ -221,23 +253,14 @@ fn draw_list(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
                 title_spans.push(Span::styled(" ·", Style::default().fg(app.theme.accent)));
             }
 
-            let mut cells = vec![
+            let cells = vec![
                 Cell::from(Span::styled(
                     format!("{:width$}", page_offset + index + 1, width = number_width),
                     Style::default().fg(Color::White),
                 )),
                 Cell::from(Line::from(title_spans)),
-                Cell::from(Span::styled(
-                    format_duration(video.duration),
-                    Style::default().fg(app.theme.muted),
-                )),
+                Cell::from(Text::from(Line::from(meta_for(video))).alignment(Alignment::Right)),
             ];
-            if show_views {
-                cells.push(Cell::from(Span::styled(
-                    format_views(video.view_count),
-                    Style::default().fg(app.theme.muted),
-                )));
-            }
             Row::new(cells)
         })
         .collect();
@@ -353,23 +376,18 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &mut App, video: &Video) {
     )));
     // Watch Later and Liked videos drop the view count from this line too.
     let meta = if app.feed_hides_view_counts() {
-        format!(
-            "{} · {}",
-            format_duration(video.duration),
-            relative_time(video.timestamp)
-        )
+        vec![Span::styled(
+            format!(
+                "{} · {}",
+                format_duration(video.duration),
+                relative_time(video.timestamp)
+            ),
+            Style::default().fg(app.theme.brand),
+        )]
     } else {
-        format!(
-            "{} · {} views · {}",
-            format_duration(video.duration),
-            format_views(video.view_count),
-            relative_time(video.timestamp)
-        )
+        duration_views_spans(video, true, &app.theme)
     };
-    lines.push(Line::from(Span::styled(
-        meta,
-        Style::default().fg(app.theme.muted),
-    )));
+    lines.push(Line::from(meta));
     lines.push(Line::from(Span::styled(
         video
             .upload_date
