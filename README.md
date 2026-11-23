@@ -1,6 +1,10 @@
+<div align="center">
+
 # Utui
 
 **Minimalist terminal YouTube browser** written in Rust.
+
+</div>
 
 One native binary. No shell scripts, no `fzf`, no `jq`.  
 `yt-dlp` extracts · `mpv` plays · ratatui keeps it fast and keyboard-first.
