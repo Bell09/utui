@@ -9,17 +9,19 @@ One native binary. No shell scripts, no `fzf`, no `jq`.
 
 ## Features
 
-- **Native TUI** — clean terminal palette + one accent color
-- **Fast search** — single `yt-dlp` call, 10-minute cache
-- **Thumbnails** — kitty / sixel / iTerm2 (unicode fallback)
-- **Filters** — `:today` `:4k` `:live` `:newest` and more
-- **Feeds** — My Feeds, Subscriptions, Watch Later, Liked (cookie-backed)
-- **Playback** — video or audio-only via `mpv`
-- **Downloads** — quality picker or MP3, non-blocking
-- **Queue** — build a playlist on the fly (`X` / `Z` / `z`)
-- **Library** — saved videos + history
-- **Theming** — live pywal / wallust / matugen (background stays transparent)
-- **Scriptable** — `--json` mode
+| Feature | Description |
+|---------|-------------|
+| **Native TUI** | Clean terminal palette + one accent color |
+| **Fast search** | Single `yt-dlp` call, 10-minute cache |
+| **Thumbnails** | kitty / sixel / iTerm2 (unicode fallback) |
+| **Filters** | `:today` `:4k` `:live` `:newest` and more |
+| **Feeds** | My Feeds, Subscriptions, Watch Later, Liked (cookie-backed) |
+| **Playback** | Video or audio-only via `mpv` |
+| **Downloads** | Quality picker or MP3, non-blocking |
+| **Queue** | Build a playlist on the fly (`X` / `Z` / `z`) |
+| **Library** | Saved videos + history |
+| **Theming** | Live pywal / wallust / matugen (background stays transparent) |
+| **Scriptable** | `--json` mode |
 
 ---
 
