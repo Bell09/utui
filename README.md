@@ -84,15 +84,29 @@ utui --search "lofi" --json   # headless / scripting
 | Key | Action |
 |-----|--------|
 | `/` | Search |
-| `m` | Action menu |
 | `?` | Help |
 | `q` | Quit |
+
+### Feeds
+
+| Key | Action |
+|-----|--------|
+| `f` | Feeds (My Feeds) |
+| `w` | Watch Later |
+| `l` | Liked videos |
+| `s` | Saved videos |
+| `h` | History |
+| `u` | Subscriptions |
+
+On the home view the lowercase letters jump to feeds.  
+Uppercase `W` / `L` / `S` always toggle the highlighted video.
 
 ### Navigation & Playback
 
 | Key | Action |
 |-----|--------|
 | `j` / `k` · `↓` / `↑` | Move |
+| `n` / `p` | Next / previous page |
 | `Enter` / `Space` | Play video |
 | `A` | Play audio only |
 | `d` | Download (quality picker) |
@@ -100,12 +114,12 @@ utui --search "lofi" --json   # headless / scripting
 | `c` | Open channel |
 | `y` | Copy URL |
 | `o` | Open in browser |
-| `s` | Save / unsave |
-| `l` | Like / unlike |
-| `w` | Watch Later |
+| `S` / `s` / `a` | Save / unsave |
+| `L` / `l` | Like / unlike |
+| `W` / `w` | Watch Later toggle |
+| `r` | Remove from Saved |
 | `X` / `Z` | Queue next / end |
 | `z` | Open queue |
-| `1`–`5` | Jump feeds |
 | `R` | Refresh |
 | `b` / `Esc` | Back |
 
