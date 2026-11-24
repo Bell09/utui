@@ -153,13 +153,13 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+pub fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("could not create directory {}", parent.display()))?;
     }
     let temporary = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&temporary, contents)
+    fs::write(&temporary, contents.as_ref())
         .with_context(|| format!("could not write {}", temporary.display()))?;
     fs::rename(&temporary, path)
         .with_context(|| format!("could not replace {}", path.display()))?;

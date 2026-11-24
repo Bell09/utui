@@ -59,7 +59,10 @@ impl Store {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        let body = serde_json::to_string_pretty(self).context("could not serialize library")?;
+        // Stream the pretty JSON into one buffer instead of building the
+        // String and then copying it again for the write.
+        let mut body = Vec::with_capacity(1024);
+        serde_json::to_writer_pretty(&mut body, self).context("could not serialize library")?;
         write_atomic(path, &body)
     }
 
@@ -208,6 +211,27 @@ fn deduplicate_videos(videos: &mut Vec<Video>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saves_and_reloads_the_library() {
+        // The save path streams JSON into a byte buffer; a round trip proves
+        // the file still loads back into the same store.
+        let path =
+            std::env::temp_dir().join(format!("utui-store-save-{}.json", std::process::id()));
+        let mut store = Store::default();
+        store.add_search("rust");
+        store.record_watch(&Video {
+            id: "v".into(),
+            title: "V".into(),
+            ..Video::default()
+        });
+        store.save(&path).expect("save");
+        let loaded = Store::load(&path).expect("load");
+        assert_eq!(loaded.search_history, vec!["rust".to_string()]);
+        assert_eq!(loaded.history.len(), 1);
+        assert_eq!(loaded.history[0].video.id, "v");
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn recalls_history_entries() {

@@ -15,6 +15,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 const TOAST_LIFETIME: Duration = Duration::from_secs(5);
 
+/// How many feeds the `b` back stack keeps. Browsing can walk through dozens
+/// of pages; retaining the most recent handful is enough to step back without
+/// pinning every visited page's metadata in memory.
+const MAX_FEED_STACK: usize = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Home,
@@ -648,7 +653,6 @@ impl App {
             .and_then(|index| self.feed.items.get(index))
     }
 
-    #[allow(dead_code)]
     pub fn can_go_back(&self) -> bool {
         !self.stack.is_empty()
     }
@@ -752,8 +756,8 @@ impl App {
         }
         // Feed jumps land on Home (the bar lives there). From Browse the feed
         // you were on is pushed so `b` can return to it.
-        if self.view == View::Browse && !self.feed.items.is_empty() {
-            self.stack.push(self.feed.clone());
+        if self.view == View::Browse {
+            self.push_feed();
         }
         self.view = View::Home;
         match item.action {
@@ -789,8 +793,8 @@ impl App {
     }
 
     pub fn show_saved(&mut self, push: bool) {
-        if push && !self.feed.items.is_empty() {
-            self.stack.push(self.feed.clone());
+        if push {
+            self.push_feed();
         }
         let items = self.store.saved.clone();
         self.feed = Feed {
@@ -811,8 +815,8 @@ impl App {
     }
 
     pub fn show_history(&mut self, push: bool) {
-        if push && !self.feed.items.is_empty() {
-            self.stack.push(self.feed.clone());
+        if push {
+            self.push_feed();
         }
         let items: Vec<Video> = self
             .store
@@ -840,8 +844,8 @@ impl App {
     /// The play queue as a local list, in the order mpv will play the videos
     /// back to back. `push` remembers the feed you came from so `b` steps out.
     pub fn show_queue(&mut self, push: bool) {
-        if push && self.feed.kind != FeedKind::Queue && !self.feed.items.is_empty() {
-            self.stack.push(self.feed.clone());
+        if push && self.feed.kind != FeedKind::Queue {
+            self.push_feed();
         }
         let items = self.store.queue.clone();
         self.feed = Feed {
@@ -1078,8 +1082,8 @@ impl App {
             return;
         }
 
-        if push && !self.feed.items.is_empty() {
-            self.stack.push(self.feed.clone());
+        if push {
+            self.push_feed();
         }
 
         self.fetch_id = self.fetch_id.wrapping_add(1);
@@ -1266,11 +1270,11 @@ impl App {
 
             // Back only where there is somewhere to go back to; Esc cancels a
             // running fetch first, then steps back.
-            KeyCode::Char('b') if !self.stack.is_empty() => self.back(),
+            KeyCode::Char('b') if self.can_go_back() => self.back(),
             KeyCode::Esc => {
                 if self.loading {
                     self.cancel_pending_fetch();
-                } else if !self.stack.is_empty() || self.view == View::Browse {
+                } else if self.can_go_back() || self.view == View::Browse {
                     self.back();
                 }
             }
@@ -1715,6 +1719,18 @@ impl App {
                 self.refetch_page(self.feed_page, true);
             }
         }
+    }
+
+    /// Remember the current feed for `b`, dropping the oldest page once the
+    /// stack is full so a long browsing session cannot grow without bound.
+    fn push_feed(&mut self) {
+        if self.feed.items.is_empty() {
+            return;
+        }
+        if self.stack.len() >= MAX_FEED_STACK {
+            self.stack.remove(0);
+        }
+        self.stack.push(self.feed.clone());
     }
 
     fn back(&mut self) {
@@ -2239,6 +2255,28 @@ mod tests {
         let spec = app.pending_fetch.take().expect("refresh queues a fetch");
         assert_eq!(spec.page, 3);
         assert!(spec.bypass_cache);
+    }
+
+    #[test]
+    fn back_stack_keeps_only_the_recent_feeds() {
+        let mut app = app();
+        for index in 0..(MAX_FEED_STACK + 5) {
+            app.feed.title = format!("feed {index}");
+            app.feed.items = videos(1);
+            app.push_feed();
+        }
+        assert_eq!(app.stack.len(), MAX_FEED_STACK, "stack is capped");
+        assert_eq!(app.stack.first().unwrap().title, "feed 5", "oldest dropped");
+        assert_eq!(
+            app.stack.last().unwrap().title,
+            format!("feed {}", MAX_FEED_STACK + 4)
+        );
+
+        // An empty feed never takes a slot.
+        app.stack.clear();
+        app.feed.items.clear();
+        app.push_feed();
+        assert!(app.stack.is_empty());
     }
 
     fn search_feed() -> Feed {

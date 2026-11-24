@@ -11,6 +11,11 @@ use tokio::process::Command;
 const VIEW_FILL_MAX: usize = 60;
 const VIEW_FILL_CONCURRENCY: usize = 8;
 const VIEW_FILL_BUDGET: Duration = Duration::from_secs(12);
+/// The details pane clips descriptions to its column width, and list rows
+/// never show them at all. Keeping only the visible prefix means feeds,
+/// saved videos and the on-disk state file stay small even when YouTube
+/// returns a multi-kilobyte description.
+const MAX_DESCRIPTION_WIDTH: usize = 600;
 /// The WEB client version the player endpoint expects.
 const INNERTUBE_CLIENT: &str = "2.20241126.01.00";
 
@@ -62,7 +67,7 @@ impl Video {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FeedData {
     pub title: String,
@@ -71,7 +76,7 @@ pub struct FeedData {
     pub fetched_at: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct FetchSpec {
     pub id: u64,
     pub url: String,
@@ -112,7 +117,7 @@ fn playlist_window(page: usize, limit: usize) -> (usize, usize) {
     (start, start + limit - 1)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SearchPlan {
     pub term: String,
     pub sp: String,
@@ -249,10 +254,9 @@ async fn fetch_uncached(spec: &FetchSpec) -> Result<FeedData> {
         .map_err(|_| anyhow::anyhow!("yt-dlp timed out after {timeout_secs} seconds"))?
         .context("could not run yt-dlp (is it installed and on PATH?)")?;
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
-    if stdout.trim().is_empty() {
+    if output.stdout.iter().all(|byte| byte.is_ascii_whitespace()) {
         let detail = last_error_line(&stderr);
         if spec.requires_auth {
             if spec.cookies_browser.is_none() {
@@ -275,7 +279,12 @@ async fn fetch_uncached(spec: &FetchSpec) -> Result<FeedData> {
         bail!("No results returned by yt-dlp");
     }
 
-    let root: Value = serde_json::from_str(&stdout).context("yt-dlp returned invalid JSON")?;
+    let root: Value =
+        serde_json::from_slice(&output.stdout).context("yt-dlp returned invalid JSON")?;
+    // The parsed tree owns its own data, so release the raw JSON now: on a
+    // long playlist it is the single largest allocation in the process, and
+    // the extracted video list should not have to coexist with it.
+    drop(output);
     let mut items = extract_items(&root, spec.limit);
     // Watch Later and Liked hide the views column, so there is nothing to
     // fill there.
@@ -327,25 +336,34 @@ fn extract_items(root: &Value, limit: usize) -> Vec<Video> {
         .and_then(Value::as_str)
         .or_else(|| root.get("uploader_url").and_then(Value::as_str));
 
-    let entries = root
-        .get("entries")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_else(|| vec![root.clone()]);
-
     let mut seen = std::collections::HashSet::new();
     let mut items = Vec::new();
-    for entry in entries {
+    // Push one entry, stopping once the window is full. Borrowing the parsed
+    // entries instead of cloning the whole JSON array keeps the peak memory
+    // of a large playlist close to the finished list rather than twice it.
+    let mut take = |entry: &Value| -> bool {
         if entry.is_null() {
-            continue;
+            return false;
         }
-        if let Some(video) = parse_video(&entry, root_channel, root_channel_url) {
+        if let Some(video) = parse_video(entry, root_channel, root_channel_url) {
             if seen.insert(video.id.clone()) {
                 items.push(video);
             }
         }
-        if items.len() >= limit {
-            break;
+        items.len() >= limit
+    };
+
+    match root.get("entries").and_then(Value::as_array) {
+        Some(entries) => {
+            for entry in entries {
+                if take(entry) {
+                    break;
+                }
+            }
+        }
+        // A single-video URL has no entries array; the root is the entry.
+        None => {
+            take(root);
         }
     }
     items
@@ -517,7 +535,7 @@ fn parse_video(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|description| !description.is_empty())
-        .map(ToString::to_string);
+        .map(|description| crate::util::truncate(description, MAX_DESCRIPTION_WIDTH));
 
     let live_status = value
         .get("live_status")
@@ -638,7 +656,13 @@ fn cache_path(spec: &FetchSpec) -> Option<PathBuf> {
     )
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize)]
+struct CachedFeedRef<'a> {
+    saved_at: i64,
+    data: &'a FeedData,
+}
+
+#[derive(Deserialize)]
 struct CachedFeed {
     saved_at: i64,
     data: FeedData,
@@ -649,8 +673,8 @@ fn read_cache(spec: &FetchSpec) -> Option<FeedData> {
         return None;
     }
     let path = cache_path(spec)?;
-    let text = std::fs::read_to_string(path).ok()?;
-    let cached: CachedFeed = serde_json::from_str(&text).ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    let cached: CachedFeed = serde_json::from_slice(&bytes).ok()?;
     if now_unix().saturating_sub(cached.saved_at) <= spec.cache_ttl_secs as i64 {
         Some(cached.data)
     } else {
@@ -673,10 +697,19 @@ fn write_cache(spec: &FetchSpec, data: &FeedData) {
     if std::fs::create_dir_all(parent).is_err() {
         return;
     }
-    if let Ok(body) = serde_json::to_string(&CachedFeed {
-        saved_at: now_unix(),
-        data: data.clone(),
-    }) {
+    // Serialize the borrowed feed straight into the output buffer: cloning
+    // the whole `FeedData` here would double every title and description just
+    // to write them to disk.
+    let mut body = Vec::with_capacity(1024 + data.items.len() * 256);
+    if serde_json::to_writer(
+        &mut body,
+        &CachedFeedRef {
+            saved_at: now_unix(),
+            data,
+        },
+    )
+    .is_ok()
+    {
         let _ = write_atomic(&path, &body);
         crate::util::prune_cache_dir(parent, MAX_FEED_CACHE_FILES);
     }
@@ -748,6 +781,37 @@ mod tests {
             missing_view_ids(&items),
             vec![(1, "b".to_string()), (3, "d".to_string())]
         );
+    }
+
+    #[test]
+    fn single_video_roots_become_one_entry() {
+        // A plain watch URL makes yt-dlp emit the video itself, not an
+        // `entries` array; it must still come back as a one-item feed.
+        let root = json!({"id": "solo", "title": "Only video"});
+        let items = extract_items(&root, 50);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "solo");
+        assert_eq!(items[0].title, "Only video");
+    }
+
+    #[test]
+    fn descriptions_are_clipped_to_the_details_prefix() {
+        let long = "x".repeat(4_000);
+        let root = json!({
+            "entries": [
+                {"id": "long", "title": "Long", "description": long},
+                {"id": "short", "title": "Short", "description": "tiny"}
+            ]
+        });
+        let items = extract_items(&root, 10);
+        let stored = items[0].description.as_deref().expect("description kept");
+        assert!(
+            stored.chars().count() <= MAX_DESCRIPTION_WIDTH + 1,
+            "stored {} chars, cap is {}",
+            stored.chars().count(),
+            MAX_DESCRIPTION_WIDTH
+        );
+        assert_eq!(items[1].description.as_deref(), Some("tiny"));
     }
 
     #[test]
