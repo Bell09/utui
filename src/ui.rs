@@ -67,8 +67,8 @@ fn draw_home(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
 /// "f Feeds ,' w Watch Later `. l Liked videos ,` s Saved videos `, h History".
 const BAR_MARKS: [&str; 4] = [",'", "`.", ",`", "`,"];
 
-/// One compact line of feed shortcuts; the selected entry is highlighted in
-/// the accent color.
+/// One compact line of feed shortcuts; each letter wears its own pywal
+/// palette colour (colors 1-5), and the selected entry is also bold.
 fn draw_home_menu(frame: &mut Frame, area: Rect, app: &mut App) {
     if area.height == 0 || area.width < 20 {
         return;
@@ -85,13 +85,13 @@ fn draw_home_menu(frame: &mut Frame, area: Rect, app: &mut App) {
             ));
         }
         let selected = index == app.home_index;
-        let key_style = if selected {
-            Style::default()
-                .fg(app.theme.accent)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(app.theme.muted)
-        };
+        // f/w/l/s/h keep their own palette colours even when selected; the
+        // bold modifier and the title colour carry the selection instead.
+        let mut key_style =
+            Style::default().fg(app.theme.bar_keys[index % app.theme.bar_keys.len()]);
+        if selected {
+            key_style = key_style.add_modifier(Modifier::BOLD);
+        }
         let title_style = if selected {
             Style::default()
                 .fg(app.theme.accent)
@@ -1018,6 +1018,48 @@ mod tests {
         terminal
             .draw(|frame| draw(frame, &mut app, Instant::now()))
             .unwrap();
+    }
+
+    #[test]
+    fn home_bar_letters_use_their_palette_colors() {
+        let backend = TestBackend::new(150, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = app();
+        let colors = [
+            Color::Rgb(10, 0, 0),
+            Color::Rgb(0, 10, 0),
+            Color::Rgb(0, 0, 10),
+            Color::Rgb(10, 10, 0),
+            Color::Rgb(10, 0, 10),
+        ];
+        app.theme.bar_keys = colors;
+        terminal
+            .draw(|frame| draw(frame, &mut app, Instant::now()))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let row: String = (0..buffer.area.width)
+            .map(|x| buffer[(x, 2)].symbol())
+            .collect();
+        for (index, label) in [
+            "f Feeds",
+            "w Watch Later",
+            "l Liked videos",
+            "s Saved videos",
+            "h History",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = row
+                .find(label)
+                .unwrap_or_else(|| panic!("missing {label} in home bar: {row:?}"));
+            assert_eq!(
+                buffer[(at as u16, 2)].fg,
+                colors[index],
+                "wrong color for {label}"
+            );
+        }
     }
 
     #[test]

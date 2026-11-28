@@ -30,6 +30,15 @@ pub const DEFAULT_ERROR: Color = Color::Red;
 /// Selected row: dark text on the accent fill, the utmusix cursor look.
 pub const DEFAULT_SELECTION_FG: Color = Color::Black;
 pub const DEFAULT_SELECTION_BG: Color = DEFAULT_ACCENT;
+/// Home-bar feed letters when no palette is available: colors 1-5 in the
+/// terminal's own palette.
+pub const DEFAULT_BAR_KEYS: [Color; 5] = [
+    DEFAULT_ERROR,
+    DEFAULT_SUCCESS,
+    DEFAULT_WARN,
+    DEFAULT_ACCENT,
+    Color::Magenta,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
@@ -53,6 +62,8 @@ pub struct Theme {
     pub selection_fg: Color,
     /// Fill behind the selected row (color4, the primary accent).
     pub selection_bg: Color,
+    /// Home-bar feed letters f/w/l/s/h, one palette color each (colors 1-5).
+    pub bar_keys: [Color; 5],
 }
 
 impl Default for Theme {
@@ -68,6 +79,7 @@ impl Default for Theme {
             error: DEFAULT_ERROR,
             selection_fg: DEFAULT_SELECTION_FG,
             selection_bg: DEFAULT_SELECTION_BG,
+            bar_keys: DEFAULT_BAR_KEYS,
         }
     }
 }
@@ -113,7 +125,7 @@ impl Theme {
     }
 
     /// Map a 16-colour palette onto the semantic roles. colour0 fills the
-    /// selected row; colour5 and colour14 currently have no role either.
+    /// selected row; colors 1-5 colour the home-bar feed letters.
     fn from_palette(p: [Color; 16]) -> Self {
         Self {
             text: p[7],
@@ -126,6 +138,7 @@ impl Theme {
             error: p[1],
             selection_fg: p[0],
             selection_bg: p[4],
+            bar_keys: [p[1], p[2], p[3], p[4], p[5]],
         }
     }
 }
@@ -600,7 +613,8 @@ mod tests {
             "special": {"background": "#1b1d1e", "foreground": "#f8f8f8"},
             "colors": {
                 "color1": "#d64d4d", "color2": "#52a452", "color3": "#c8a03c",
-                "color4": "#4b8bc9", "color6": "#d0ccb4", "color7": "#a9a9a9",
+                "color4": "#4b8bc9", "color5": "#b45cc8", "color6": "#d0ccb4",
+                "color7": "#a9a9a9",
                 "color8": "#555555", "color13": "#7ec8a0", "color0": "#202124"
             }
         })
@@ -620,6 +634,17 @@ mod tests {
         assert_eq!(theme.text, Color::Rgb(0xa9, 0xa9, 0xa9));
         assert_eq!(theme.selection_bg, theme.accent);
         assert_eq!(theme.selection_fg, Color::Rgb(0x20, 0x21, 0x24));
+        assert_eq!(
+            theme.bar_keys,
+            [
+                Color::Rgb(0xd6, 0x4d, 0x4d),
+                Color::Rgb(0x52, 0xa4, 0x52),
+                Color::Rgb(0xc8, 0xa0, 0x3c),
+                Color::Rgb(0x4b, 0x8b, 0xc9),
+                Color::Rgb(0xb4, 0x5c, 0xc8),
+            ],
+            "home bar letters use palette colors 1 through 5"
+        );
     }
 
     #[test]
@@ -682,6 +707,7 @@ mod tests {
         assert_eq!(theme.text, DEFAULT_TEXT);
         assert_eq!(theme.selection_bg, DEFAULT_ACCENT);
         assert_eq!(theme.selection_fg, DEFAULT_SELECTION_FG);
+        assert_eq!(theme.bar_keys, DEFAULT_BAR_KEYS);
     }
 
     #[test]
