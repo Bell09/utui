@@ -126,8 +126,9 @@ fn draw_browse(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
 const GRID_COLUMNS: usize = 8;
 /// Smallest slot worth drawing a card in, art plus gap.
 const MIN_CARD_SLOT: u16 = 16;
-/// Empty columns between two cards' art.
-const CARD_GAP_X: u16 = 4;
+/// Empty columns between two cards' art. Kept small: with a fixed number
+/// of cards per row this is the only knob that makes the art itself bigger.
+const CARD_GAP_X: u16 = 2;
 /// Blank rows between a card's meta row and the next row of art.
 const CARD_GAP_Y: u16 = 2;
 /// Breathing room between the feed banner (or decorative rule) and the grid.
@@ -165,9 +166,10 @@ fn card_grid(area: Rect) -> CardGrid {
         art_cols,
         art_rows,
         row_stride: art_rows + 2 + CARD_GAP_Y,
-        // Centre the grid: leftover columns split evenly on both sides
-        // instead of piling up against the right edge.
-        x: area.x + (area.width - columns as u16 * slot) / 2,
+        // Centre the grid on the cards themselves: the last card in a row
+        // needs no gap after it, and counting that trailing gap would make
+        // the right edge look wider than the left.
+        x: area.x + (area.width - (columns as u16 * slot).saturating_sub(CARD_GAP_X)) / 2,
     }
 }
 
