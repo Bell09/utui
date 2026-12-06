@@ -24,6 +24,12 @@
 
 use std::collections::HashSet;
 use std::io::Write;
+use std::sync::Mutex;
+
+/// Escape bytes that delete every image the placer currently believes the
+/// terminal holds. Kept here because a panic hook cannot borrow the placer:
+/// it runs from anywhere, so it reads this snapshot instead.
+static EMERGENCY_CLEANUP: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 /// First image id given to a cover. Ids 1-999 stay free for other programs'
 /// inline images, and this app only ever deletes the ids it sent.
@@ -126,10 +132,14 @@ impl CoverPlacer {
     pub fn begin_frame(&mut self, screen: (u16, u16)) {
         self.wanted.clear();
         if self.screen.is_some_and(|last| last != screen) {
+            let had_images = !self.sent.is_empty();
             for id in self.sent.drain() {
                 delete_image(&mut self.out, id);
             }
             self.placed.clear();
+            if had_images {
+                self.publish_cleanup();
+            }
         }
         self.screen = Some(screen);
     }
@@ -159,6 +169,7 @@ impl CoverPlacer {
         if self.sent.insert(id) {
             self.ever_sent = true;
             transmit_and_place(&mut self.out, &placement, png);
+            self.publish_cleanup();
         } else {
             place(&mut self.out, &placement);
         }
@@ -184,6 +195,7 @@ impl CoverPlacer {
         if self.sent.remove(&id) {
             delete_image(&mut self.out, id);
             self.placed.retain(|placement| placement.id != id);
+            self.publish_cleanup();
         }
     }
 
@@ -191,10 +203,14 @@ impl CoverPlacer {
     /// Used after the terminal was left and re-entered (playing media), where
     /// the alternate screen and its images are gone.
     pub fn reset(&mut self) {
+        let had_images = !self.sent.is_empty();
         self.sent.clear();
         self.placed.clear();
         self.wanted.clear();
         self.screen = None;
+        if had_images {
+            self.publish_cleanup();
+        }
     }
 
     /// Whether anything was ever sent, so exit knows whether to clean up.
@@ -213,7 +229,19 @@ impl CoverPlacer {
         for id in self.sent.drain() {
             delete_image(&mut out, id);
         }
+        self.publish_cleanup();
         out
+    }
+
+    /// Refresh the snapshot a panic hook uses to free the terminal's images.
+    fn publish_cleanup(&self) {
+        let mut bytes = Vec::new();
+        for &id in &self.sent {
+            delete_image(&mut bytes, id);
+        }
+        if let Ok(mut slot) = EMERGENCY_CLEANUP.lock() {
+            *slot = bytes;
+        }
     }
 
     /// The escape bytes to write after the frame. The caller writes and
@@ -221,6 +249,17 @@ impl CoverPlacer {
     pub fn output(&mut self) -> &mut Vec<u8> {
         &mut self.out
     }
+}
+
+/// Delete every image the placer sent, for a panic hook that has no access to
+/// the placer. Empty when the snapshot cannot be read (the panic happened
+/// mid-update), where leaving the alternate screen still takes the pictures
+/// off screen.
+pub fn emergency_cleanup() -> Vec<u8> {
+    EMERGENCY_CLEANUP
+        .try_lock()
+        .map(|bytes| bytes.clone())
+        .unwrap_or_default()
 }
 
 /// `a=T` sends the picture and places it at the cursor in one command. Long

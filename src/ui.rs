@@ -410,7 +410,9 @@ fn card_meta(
     show_views: bool,
     width: u16,
 ) -> Line<'static> {
-    let text = Style::default().fg(app.theme.accent);
+    // Duration and views read as one white field ("15:11 ~ 23.5K"); only the
+    // number separator stays muted.
+    let text = Style::default().fg(Color::White);
     let mut spans = vec![
         Span::styled(number.to_string(), Style::default().fg(Color::White)),
         Span::styled(" · ", Style::default().fg(app.theme.muted)),

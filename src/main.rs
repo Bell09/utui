@@ -19,6 +19,7 @@ use crossterm::event::{self, Event};
 use serde::Serialize;
 use std::io::{self, IsTerminal, Write};
 use std::process::{Command as StdCommand, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use store::Store;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -30,6 +31,59 @@ use tokio::task::JoinHandle;
 /// memory while a whole page of JPEGs is being decoded; fewer would leave the
 /// grid visibly filling in.
 const COVER_FETCH_CONCURRENCY: usize = 3;
+
+/// Set by the signal handler; the event loop turns it into the normal
+/// shutdown so images, caches and the terminal are still cleaned up.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(signal: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+    // Keep the default action for a second signal, so a stuck cleanup can
+    // still be killed.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+    }
+}
+
+/// Turn SIGINT/SIGTERM/SIGHUP into a flag the event loop polls. Without this,
+/// a `kill` would leave the alternate screen and its inline images behind.
+fn install_signal_handlers() {
+    let handler: extern "C" fn(libc::c_int) = on_signal;
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        unsafe {
+            libc::signal(signal, handler as libc::sighandler_t);
+        }
+    }
+}
+
+/// Cover files are a rebuildable cache; none of them should outlive the run
+/// that downloaded them.
+fn clear_cover_caches(paths: &config::Paths) {
+    for dir in [paths.thumb_cache_dir(), paths.thumbnail_hd_dir()] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The work a panic does before the process aborts: free the terminal's
+/// inline images, leave the alternate screen, and drop the cover caches.
+fn panic_cleanup(paths: &config::Paths) {
+    let mut out = io::stdout();
+    let _ = out.write_all(&kitty_art::emergency_cleanup());
+    let _ = out.flush();
+    ratatui::restore();
+    clear_cover_caches(paths);
+}
+
+/// Restore the terminal and clear the cover caches when a panic escapes.
+/// With `panic = "abort"` no destructor runs, so the hook is the only place
+/// that can put the terminal back.
+fn install_panic_hook(paths: config::Paths) {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        panic_cleanup(&paths);
+        default(info);
+    }));
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -210,6 +264,8 @@ async fn run_tui(app: &mut App) -> Result<()> {
     // Kitty, WezTerm, Ghostty and Konsole show feed covers as real pictures;
     // everywhere else the cards keep their quadrant-block art.
     app.enable_kitty_cards();
+    install_signal_handlers();
+    install_panic_hook(app.paths.clone());
     // Fetch the signed-in account name in the background for the header.
     if let Some(browser) = app.config.cookies_browser.clone() {
         let tx = tx.clone();
@@ -231,6 +287,11 @@ async fn run_tui(app: &mut App) -> Result<()> {
 
     let result: Result<()> = async {
         loop {
+            // A signal only records the request; breaking here runs the
+            // normal shutdown, which frees the images and the caches.
+            if INTERRUPTED.load(Ordering::SeqCst) {
+                break;
+            }
             // While a spinner or toast is on screen, poll briskly so the
             // animation stays smooth; when nothing moves, sleep between
             // polls. Key latency is unaffected: a keypress wakes the poll
@@ -246,7 +307,9 @@ async fn run_tui(app: &mut App) -> Result<()> {
             let poll = if animating || cover_work {
                 Duration::from_millis(35)
             } else {
-                Duration::from_millis(250)
+                // Short enough that a quit signal is noticed almost at once:
+                // the handler only sets a flag, checked between polls.
+                Duration::from_millis(50)
             };
             if event::poll(poll)? {
                 match event::read()? {
@@ -433,6 +496,7 @@ async fn run_tui(app: &mut App) -> Result<()> {
             let _ = out.flush();
         }
     }
+    clear_cover_caches(&app.paths);
     ratatui::restore();
     if let Err(error) = app.persist() {
         eprintln!("utui: could not save library: {error}");
@@ -500,6 +564,13 @@ fn video_format(height: Option<u32>) -> String {
     }
 }
 
+/// Download one video, preferring no browser cookies.
+///
+/// A signed-in YouTube session can make yt-dlp receive SABR-only streams it
+/// cannot download ("Requested format is not available"), while the
+/// anonymous client still exposes every format. Cookies are only retried
+/// when the anonymous attempt fails, which is when they can actually help
+/// (age-gated or members-only videos).
 async fn download_media(
     config: &Config,
     video: &yt::Video,
@@ -507,6 +578,27 @@ async fn download_media(
     height: Option<u32>,
     tx: &mpsc::UnboundedSender<Msg>,
     job_id: u64,
+) -> Result<String> {
+    let cookies = config.cookies_browser.as_deref();
+    match run_download(config, video, audio, height, tx, job_id, None).await {
+        Ok(message) => Ok(message),
+        Err(first) if cookies.is_some() => {
+            run_download(config, video, audio, height, tx, job_id, cookies)
+                .await
+                .map_err(|second| anyhow::anyhow!("{first}; with browser cookies: {second}"))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn run_download(
+    config: &Config,
+    video: &yt::Video,
+    audio: bool,
+    height: Option<u32>,
+    tx: &mpsc::UnboundedSender<Msg>,
+    job_id: u64,
+    cookies: Option<&str>,
 ) -> Result<String> {
     let directory = if audio {
         config.download_audio_dir()
@@ -546,7 +638,7 @@ async fn download_media(
             .arg("--merge-output-format")
             .arg("mp4");
     }
-    if let Some(browser) = &config.cookies_browser {
+    if let Some(browser) = cookies {
         command.arg("--cookies-from-browser").arg(browser);
     }
     command
@@ -608,9 +700,31 @@ async fn download_media(
 
 #[cfg(test)]
 mod tests {
-    use super::{player_args, video_format};
-    use crate::config::Config;
+    use super::{clear_cover_caches, panic_cleanup, player_args, video_format};
+    use crate::config::{Config, Paths};
     use crate::yt::Video;
+
+    #[test]
+    fn panic_cleanup_drops_both_cover_caches() {
+        let root = std::env::temp_dir().join(format!("utui-panic-clean-{}", std::process::id()));
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        std::fs::create_dir_all(paths.thumb_cache_dir()).unwrap();
+        std::fs::create_dir_all(paths.thumbnail_hd_dir()).unwrap();
+        std::fs::write(paths.thumbnail_file("a"), b"block").unwrap();
+        std::fs::write(paths.kitty_thumbnail_file("a"), b"hd").unwrap();
+
+        panic_cleanup(&paths);
+
+        assert!(!paths.thumb_cache_dir().exists());
+        assert!(!paths.thumbnail_hd_dir().exists());
+        // The hook may run when nothing was cached; clearing again is fine.
+        clear_cover_caches(&paths);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn quality_cap_builds_selector() {
@@ -619,8 +733,8 @@ mod tests {
             "bv*[height<=720]+ba/b[height<=720]"
         );
         assert_eq!(
-            video_format(Some(160)),
-            "bv*[height<=160]+ba/b[height<=160]"
+            video_format(Some(144)),
+            "bv*[height<=144]+ba/b[height<=144]"
         );
         assert_eq!(video_format(None), "bestvideo*+bestaudio/best");
     }

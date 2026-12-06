@@ -1770,6 +1770,7 @@ dependencies = [
  "crossterm",
  "directories",
  "image",
+ "libc",
  "ratatui",
  "reqwest",
  "ring",
