@@ -46,13 +46,30 @@ Rust 1.86+ to build.
 
 ## Install
 
+Install directly with curl (Git is not required):
+
 ```bash
-git clone https://github.com/Bell09/utui
-cd utui
-cargo build --release
-install -Dm755 target/release/utui ~/.local/bin/utui
+curl -fsSL https://raw.githubusercontent.com/Bell09/utui/main/install.sh | sh
 ```
 
+The installer downloads the source archive from GitHub and compiles Utui locally
+with Cargo. Make sure Rust/Cargo is installed first.
+
+Optional install locations:
+
+```bash
+# Install to ~/.local/bin (default)
+curl -fsSL https://raw.githubusercontent.com/Bell09/utui/main/install.sh | sh
+
+# Install to /usr/local/bin
+curl -fsSL https://raw.githubusercontent.com/Bell09/utui/main/install.sh | sh -s -- --system
+
+# Install to ~/bin
+curl -fsSL https://raw.githubusercontent.com/Bell09/utui/main/install.sh | sh -s -- --prefix "$HOME"
+
+# Uninstall the binary
+curl -fsSL https://raw.githubusercontent.com/Bell09/utui/main/install.sh | sh -s -- --uninstall
+```
 
 **Arch Linux (AUR) not available right now**
 
