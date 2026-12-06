@@ -8,8 +8,8 @@
 
 </div>
 
-One native binary. No shell scripts, no `fzf`, no `jq`.  
-`yt-dlp` extracts · `mpv` plays · ratatui keeps it fast and keyboard-first.
+Solo project — Built and maintained by me.
+Pull requests are not accepted. Issues for bugs are welcome.
 
 ---
 
