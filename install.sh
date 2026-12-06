@@ -6,8 +6,10 @@
 #   sh install.sh --prefix ~/bin   # anywhere else
 #   sh install.sh --uninstall
 #
-# Run it from a utui source checkout: there are no prebuilt release assets,
-# so the binary is always compiled locally with cargo.
+# Can be run from a source checkout or directly with:
+#   curl -fsSL https://raw.githubusercontent.com/Bell09/utui/main/install.sh | sh
+# Source is downloaded as a GitHub tarball (Git is not required); compilation
+# still happens locally with cargo.
 #
 # Runtime dependencies: yt-dlp (search, feeds, media), mpv (playback) and
 # ffmpeg (downloads). Settings live in ~/.config/utui.
@@ -85,8 +87,26 @@ if [ "$UNINSTALL" -eq 1 ]; then
     exit 0
 fi
 
-HERE=$(CDPATH= cd "$(dirname "$0")" && pwd)
-cd "$HERE"
+# When piped from curl, this script has no source tree beside it. Download the
+# repository archive and build from a temporary directory; Git is not needed.
+if [ ! -f Cargo.toml ]; then
+    for tool in curl tar; do
+        command -v "$tool" >/dev/null 2>&1 || {
+            echo "install.sh: $tool is required to download the source" >&2
+            exit 1
+        }
+    done
+    TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/utui-install.XXXXXX")
+    trap 'rm -rf "$TMP_DIR"' EXIT HUP INT TERM
+    ARCHIVE="$TMP_DIR/utui.tar.gz"
+    echo "Downloading Utui source..."
+    curl -fsSL "https://codeload.github.com/Bell09/utui/tar.gz/refs/heads/main" -o "$ARCHIVE"
+    tar -xzf "$ARCHIVE" -C "$TMP_DIR" --strip-components=1
+    cd "$TMP_DIR"
+else
+    HERE=$(CDPATH= cd "$(dirname "$0")" && pwd)
+    cd "$HERE"
+fi
 
 if ! command -v cargo >/dev/null 2>&1; then
     echo "install.sh: cargo not found; install Rust from https://rustup.rs" >&2
