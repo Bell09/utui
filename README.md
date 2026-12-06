@@ -54,14 +54,25 @@ install -Dm755 target/release/utui ~/.local/bin/utui
 ```
 
 
-
-**Arch Linux (AUR)**
+**Arch Linux (AUR) not available right now**
 
 ```bash
 paru -S utui   # or yay -S utui
 ```
 
 ---
+
+## Arch Linux
+Supported distributions:
+
+Arch Linux
+Garuda Linux
+CachyOS
+EndeavourOS
+Manjaro
+Artix Linux
+BlackArch Linux
+
 
 ## Usage
 
