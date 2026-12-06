@@ -7,7 +7,7 @@
 #   sh install.sh --uninstall
 #
 # Can be run from a source checkout or directly with:
-#   curl -fsSL https://raw.githubusercontent.com/Bell09/utui/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/Bell09/utui/master/install.sh | sh
 # Source is downloaded as a GitHub tarball (Git is not required); compilation
 # still happens locally with cargo.
 #
@@ -100,7 +100,7 @@ if [ ! -f Cargo.toml ]; then
     trap 'rm -rf "$TMP_DIR"' EXIT HUP INT TERM
     ARCHIVE="$TMP_DIR/utui.tar.gz"
     echo "Downloading Utui source..."
-    curl -fsSL "https://codeload.github.com/Bell09/utui/tar.gz/refs/heads/main" -o "$ARCHIVE"
+    curl -fsSL "https://codeload.github.com/Bell09/utui/tar.gz/refs/heads/master" -o "$ARCHIVE"
     tar -xzf "$ARCHIVE" -C "$TMP_DIR" --strip-components=1
     cd "$TMP_DIR"
 else
