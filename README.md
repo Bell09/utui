@@ -4,6 +4,8 @@
 
 **Minimalist terminal YouTube browser** written in Rust.
 
+![Utui showing a feed as a grid of cover cards](assets/screenshot.png)
+
 </div>
 
 One native binary. No shell scripts, no `fzf`, no `jq`.  
