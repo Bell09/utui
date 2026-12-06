@@ -2,7 +2,7 @@
 
 # Utui
 
-**Minimalist terminal YouTube browser** written in Rust.
+**An elegant lightweight YouTube on your terminal** written in Rust.
 
 ![Utui showing a feed as a grid of cover cards](assets/screenshot.png)
 
