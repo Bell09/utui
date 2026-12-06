@@ -1,18 +1,13 @@
 #!/bin/sh
-# Build utui from source and install the binary.
+# Dependency-aware source installer for utui.
 #
-#   sh install.sh                  # ~/.local/bin
-#   sh install.sh --system         # /usr/local/bin (sudo when needed)
-#   sh install.sh --prefix ~/bin   # anywhere else
+#   curl -fsSL https://raw.githubusercontent.com/Bell09/utui/master/install.sh | sh
+#   sh install.sh --system
+#   sh install.sh --prefix ~/bin
 #   sh install.sh --uninstall
 #
-# Can be run from a source checkout or directly with:
-#   curl -fsSL https://raw.githubusercontent.com/Bell09/utui/master/install.sh | sh
-# Source is downloaded as a GitHub tarball (Git is not required); compilation
-# still happens locally with cargo.
-#
-# Runtime dependencies: yt-dlp (search, feeds, media), mpv (playback) and
-# ffmpeg (downloads). Settings live in ~/.config/utui.
+# Downloads the source archive (Git is not required), checks build/runtime
+# dependencies, offers to install missing packages, then builds locally.
 set -eu
 
 BIN="utui"
@@ -87,19 +82,133 @@ if [ "$UNINSTALL" -eq 1 ]; then
     exit 0
 fi
 
+# Detect the package manager and create package lists for missing commands.
+detect_packages() {
+    PM=""
+    BUILD_PACKAGES=""
+    RUNTIME_PACKAGES=""
+    if command -v pacman >/dev/null 2>&1; then
+        PM=pacman
+        BUILD_PACKAGES="base-devel rust"
+        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
+    elif command -v apt-get >/dev/null 2>&1; then
+        PM=apt
+        BUILD_PACKAGES="build-essential cargo rustc"
+        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
+    elif command -v dnf >/dev/null 2>&1; then
+        PM=dnf
+        BUILD_PACKAGES="gcc gcc-c++ make cargo rust"
+        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
+    elif command -v zypper >/dev/null 2>&1; then
+        PM=zypper
+        BUILD_PACKAGES="gcc gcc-c++ make cargo rust"
+        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
+    elif command -v apk >/dev/null 2>&1; then
+        PM=apk
+        BUILD_PACKAGES="build-base cargo rust"
+        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
+    elif command -v xbps-install >/dev/null 2>&1; then
+        PM=xbps
+        BUILD_PACKAGES="base-devel cargo rust"
+        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
+    fi
+}
+
+as_root() {
+    if [ "$(id -u)" -eq 0 ]; then
+        "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo "$@"
+    else
+        echo "install.sh: installing packages requires root or sudo" >&2
+        exit 1
+    fi
+}
+
+install_packages() {
+    case "$PM" in
+        pacman) as_root pacman -Sy --needed $1 ;;
+        apt) as_root apt-get update; as_root apt-get install -y $1 ;;
+        dnf) as_root dnf install -y $1 ;;
+        zypper) as_root zypper --non-interactive install $1 ;;
+        apk) as_root apk add $1 ;;
+        xbps) as_root xbps-install -Sy $1 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Check essential download/build tools plus the runtime tools utui uses.
+missing=""
+for tool in curl tar cargo rustc yt-dlp mpv ffmpeg; do
+    command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+done
+
+if [ -n "$missing" ]; then
+    detect_packages
+    if [ -z "$PM" ]; then
+        echo "Missing dependencies:$missing" >&2
+        echo "No supported package manager found. Install them manually, then rerun." >&2
+        exit 1
+    fi
+
+    echo "Missing dependencies:$missing"
+    echo "Detected package manager: $PM"
+    echo "The installer can install the required build and runtime packages."
+    if [ -t 0 ]; then
+        printf "Install missing dependencies now? [Y/n] "
+        read answer || answer=""
+        case "$answer" in
+            n|N|no|NO|No) echo "Install the dependencies listed above, then rerun."; exit 1 ;;
+        *) ;;
+        esac
+    else
+        echo "Non-interactive run: attempting package installation."
+    fi
+
+    packages=""
+    for tool in $missing; do
+        case "$tool" in
+            curl|tar) packages="$packages $tool" ;;
+            cargo|rustc)
+                case "$PM" in
+                    pacman) packages="$packages rust" ;;
+                    apt) packages="$packages cargo rustc" ;;
+                    dnf|zypper) packages="$packages cargo rust" ;;
+                    apk|xbps) packages="$packages cargo rust" ;;
+                esac ;;
+            yt-dlp) packages="$packages yt-dlp" ;;
+            mpv) packages="$packages mpv" ;;
+            ffmpeg) packages="$packages ffmpeg" ;;
+        esac
+    done
+    # Remove duplicate package names before invoking the package manager.
+    unique_packages=""
+    for package in $packages; do
+        case " $unique_packages " in
+            *" $package "*) ;;
+            *) unique_packages="$unique_packages $package" ;;
+        esac
+    done
+    install_packages "$unique_packages"
+
+    still_missing=""
+    for tool in curl tar cargo rustc yt-dlp mpv ffmpeg; do
+        command -v "$tool" >/dev/null 2>&1 || still_missing="$still_missing $tool"
+    done
+    if [ -n "$still_missing" ]; then
+        echo "Still missing after package installation:$still_missing" >&2
+        echo "Install these manually and rerun the installer." >&2
+        exit 1
+    fi
+fi
+
 # When piped from curl, this script has no source tree beside it. Download the
 # repository archive and build from a temporary directory; Git is not needed.
 if [ ! -f Cargo.toml ]; then
-    for tool in curl tar; do
-        command -v "$tool" >/dev/null 2>&1 || {
-            echo "install.sh: $tool is required to download the source" >&2
-            exit 1
-        }
-    done
     TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/utui-install.XXXXXX")
     trap 'rm -rf "$TMP_DIR"' EXIT HUP INT TERM
     ARCHIVE="$TMP_DIR/utui.tar.gz"
-    echo "Downloading Utui source..."
+    echo "Downloading utui source from master..."
     curl -fsSL "https://codeload.github.com/Bell09/utui/tar.gz/refs/heads/master" -o "$ARCHIVE"
     tar -xzf "$ARCHIVE" -C "$TMP_DIR" --strip-components=1
     cd "$TMP_DIR"
@@ -108,23 +217,11 @@ else
     cd "$HERE"
 fi
 
-if ! command -v cargo >/dev/null 2>&1; then
-    echo "install.sh: cargo not found; install Rust from https://rustup.rs" >&2
-    exit 1
-fi
-
-for tool in yt-dlp mpv; do
-    command -v "$tool" >/dev/null 2>&1 ||
-        echo "warning: $tool is not installed; utui needs it at runtime" >&2
-done
-command -v ffmpeg >/dev/null 2>&1 ||
-    echo "warning: ffmpeg is not installed; downloads need it" >&2
-
 echo "Building utui (release)..."
 cargo build --release
 
 if [ -d "$INSTALL_DIR" ] && [ ! -w "$INSTALL_DIR" ]; then
-    sudo install -Dm755 target/release/utui "$TARGET"
+    as_root install -Dm755 target/release/utui "$TARGET"
 else
     install -Dm755 target/release/utui "$TARGET"
 fi
