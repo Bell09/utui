@@ -127,12 +127,12 @@ as_root() {
 
 install_packages() {
     case "$PM" in
-        pacman) as_root pacman -Sy --needed $1 ;;
+        pacman) as_root pacman -Syu --needed $1 ;;
         apt) as_root apt-get update; as_root apt-get install -y $1 ;;
         dnf) as_root dnf install -y $1 ;;
         zypper) as_root zypper --non-interactive install $1 ;;
         apk) as_root apk add $1 ;;
-        xbps) as_root xbps-install -Sy $1 ;;
+        xbps) as_root xbps-install -Syu $1 ;;
         *) return 1 ;;
     esac
 }
