@@ -1,6 +1,7 @@
 use crate::app::{
     visible_home_items, App, FeedKind, HomeItem, Overlay, ToastKind, View, QUALITIES,
 };
+use crate::covers::Cover;
 use crate::theme::Theme;
 use crate::thumb::{CARD_ART_COLS, CARD_ART_ROWS};
 use crate::util::{format_duration, format_views, truncate};
@@ -28,6 +29,10 @@ fn flip_rule(s: &str) -> String {
 
 pub fn draw(frame: &mut Frame, app: &mut App, now: Instant) {
     let area = frame.area();
+    // Covers shown as real terminal images float above the cells ratatui
+    // draws. Every frame declares which placements it wants; anything else is
+    // removed when the frame ends.
+    app.kitty_covers.begin_frame((area.width, area.height));
     // No background paint: the terminal's own surface (transparency,
     // blur, wallpaper) shows through everywhere.
     let layout = Layout::vertical([
@@ -51,6 +56,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: Instant) {
     if let Some(overlay) = &app.overlay {
         draw_overlay(frame, area, app, overlay);
     }
+
+    // Remove placements the frame no longer wants (an overlay hides the grid,
+    // the page scrolled, a cover left the cache). This only writes commands.
+    app.kitty_covers.finish_frame();
 }
 
 fn draw_home(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
@@ -112,35 +121,58 @@ fn draw_browse(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
     draw_feed_content(frame, area, app, now);
 }
 
-/// One card's footprint: the art box plus a title row, a meta row, and a
-/// blank row that separates it from the card below.
-const CARD_WIDTH: u16 = CARD_ART_COLS + 2;
-const CARD_HEIGHT: u16 = CARD_ART_ROWS + 3;
+/// Cards per row the grid aims for. Wide terminals show all of them; narrow
+/// ones fit fewer rather than squeezing a card illegibly small.
+const GRID_COLUMNS: usize = 8;
+/// Smallest slot worth drawing a card in, art plus gap.
+const MIN_CARD_SLOT: u16 = 16;
+/// Empty columns between two cards' art.
+const CARD_GAP_X: u16 = 4;
+/// Blank rows between a card's meta row and the next row of art.
+const CARD_GAP_Y: u16 = 2;
+/// Breathing room between the feed banner (or decorative rule) and the grid.
+const GRID_PAD_TOP: u16 = 1;
+
+/// Where every card of one frame goes. The art box is derived from the
+/// terminal width so the grid always fits its column count, while the cached
+/// cover canvas keeps its fixed high-resolution aspect.
+#[derive(Debug, Clone, Copy)]
+struct CardGrid {
+    columns: usize,
+    /// Columns from one card's left edge to the next.
+    slot: u16,
+    /// Art box of one card, in cells.
+    art_cols: u16,
+    art_rows: u16,
+    /// Rows from one card row's top to the next.
+    row_stride: u16,
+    /// Left edge of the first card.
+    x: u16,
+}
+
+fn card_grid(area: Rect) -> CardGrid {
+    let columns = usize::from((area.width / MIN_CARD_SLOT).clamp(1, GRID_COLUMNS as u16));
+    let slot = area.width / columns as u16;
+    let art_cols = slot.saturating_sub(CARD_GAP_X).max(4);
+    // Keep the card's on-screen aspect (a cell is about twice as tall as it
+    // is wide) while rounding the art to whole rows.
+    let art_rows = ((u32::from(art_cols) * u32::from(CARD_ART_ROWS) + u32::from(CARD_ART_COLS) / 2)
+        / u32::from(CARD_ART_COLS))
+    .max(2) as u16;
+    CardGrid {
+        columns,
+        slot,
+        art_cols,
+        art_rows,
+        row_stride: art_rows + 2 + CARD_GAP_Y,
+        // Centre the grid: leftover columns split evenly on both sides
+        // instead of piling up against the right edge.
+        x: area.x + (area.width - columns as u16 * slot) / 2,
+    }
+}
 
 fn draw_feed_content(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
     draw_cards(frame, area, app, now);
-}
-
-/// "19:56 ~ 964.9K" — duration and view count in one field, with the separator
-/// tilde picked out in white. Feeds without view counts, and videos whose count
-/// failed to resolve, show the duration alone.
-fn duration_views_spans(
-    video: &Video,
-    with_views: bool,
-    text: Style,
-    tilde: Style,
-) -> Vec<Span<'static>> {
-    let duration = format_duration(video.duration);
-    match (with_views, video.view_count) {
-        (true, Some(_)) => vec![
-            Span::styled(duration, text),
-            Span::raw(" "),
-            Span::styled("~", tilde),
-            Span::raw(" "),
-            Span::styled(format_views(video.view_count), text),
-        ],
-        _ => vec![Span::styled(duration, text)],
-    }
 }
 
 /// A one-row banner for paged feeds and the play queue, naming the window or
@@ -187,19 +219,25 @@ fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
         return;
     }
     let area = feed_banner(frame, area, app);
+    // A blank row above the grid keeps the first row of art off the banner.
+    let area = Rect {
+        y: area.y.saturating_add(GRID_PAD_TOP),
+        height: area.height.saturating_sub(GRID_PAD_TOP),
+        ..area
+    };
 
-    let columns = usize::from((area.width / CARD_WIDTH).max(1));
+    let grid = card_grid(area);
     // Vertical movement steps a whole row, so the key map needs the width of
     // the grid the user is looking at.
-    app.grid_columns = columns;
-    let total_rows = app.feed.items.len().div_ceil(columns);
-    let visible_rows = usize::from((area.height / CARD_HEIGHT).max(1));
+    app.grid_columns = grid.columns;
+    let total_rows = app.feed.items.len().div_ceil(grid.columns);
+    let visible_rows = usize::from((area.height / grid.row_stride).max(1));
     let selected = app
         .table_state
         .selected()
         .unwrap_or(0)
         .min(app.feed.items.len() - 1);
-    let selected_row = selected / columns;
+    let selected_row = selected / grid.columns;
     // Keep the selected card roughly centered, clamped to the ends, without
     // storing a scroll position that could drift from the selection.
     let first_row = selected_row
@@ -208,21 +246,27 @@ fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
 
     let page_offset = app.feed_page.saturating_sub(1) * app.config.results;
     let show_views = !app.feed_hides_view_counts();
+    // An overlay sits over the grid; hiding the pictures keeps them out of the
+    // panel's way, and `finish_frame` removes them.
+    let show_art = app.overlay.is_none();
     let mut wanted: Vec<usize> = Vec::new();
+    // Placements are queued after the immutable walk, because `want` needs
+    // the placer mutably while the cards are borrowed from `app`.
+    let mut kitty: Vec<(u32, std::sync::Arc<Vec<u8>>, u16, u16)> = Vec::new();
 
     {
         let view = &*app;
         for row in first_row..total_rows {
-            let y = area.y + ((row - first_row) * usize::from(CARD_HEIGHT)) as u16;
+            let y = area.y + ((row - first_row) * usize::from(grid.row_stride)) as u16;
             if y >= area.bottom() {
                 break;
             }
-            for column in 0..columns {
-                let index = row * columns + column;
+            for column in 0..grid.columns {
+                let index = row * grid.columns + column;
                 if index >= view.feed.items.len() {
                     break;
                 }
-                let x = area.x + (column * usize::from(CARD_WIDTH)) as u16;
+                let x = grid.x + (column * usize::from(grid.slot)) as u16;
                 if x >= area.right() {
                     break;
                 }
@@ -231,36 +275,60 @@ fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
                 // A card on the last visible row may only partly fit; clip
                 // every piece to the grid area so nothing is drawn past the
                 // terminal buffer.
-                let art = Rect::new(x, y, CARD_ART_COLS, CARD_ART_ROWS).intersection(area);
+                let art = Rect::new(x, y, grid.art_cols, grid.art_rows).intersection(area);
                 if !art.is_empty() {
-                    if let Some(image) = view.covers.image(&video.id) {
-                        draw_cover(frame, art, image);
-                    } else {
-                        let mark = Rect::new(x, y, 1, 1).intersection(area);
-                        frame.render_widget(
-                            Paragraph::new("▧").style(Style::default().fg(view.theme.muted)),
-                            mark,
-                        );
+                    match view.covers.cover(&video.id) {
+                        Some(Cover::Blocks(image)) => draw_cover(frame, art, image),
+                        Some(Cover::Kitty(cover)) if view.kitty_art => {
+                            // The cells under a real image are kept blank, so
+                            // nothing peeks out while it is placed or removed.
+                            frame.render_widget(Clear, art);
+                            // A partly visible art box would squash the
+                            // picture, so wait for the row to scroll fully in.
+                            if show_art && art.width == grid.art_cols && art.height == grid.art_rows
+                            {
+                                kitty.push((cover.id, cover.png.clone(), art.x, art.y));
+                            }
+                        }
+                        Some(Cover::Kitty(_)) => frame.render_widget(Clear, art),
+                        None => {
+                            let mark = Rect::new(x, y, 1, 1).intersection(area);
+                            frame.render_widget(
+                                Paragraph::new("▧").style(Style::default().fg(view.theme.muted)),
+                                mark,
+                            );
+                        }
                     }
                 }
 
-                let title = Rect::new(x, y + CARD_ART_ROWS, CARD_ART_COLS, 1).intersection(area);
+                let title = Rect::new(x, y + grid.art_rows, grid.art_cols, 1).intersection(area);
                 if !title.is_empty() {
                     frame.render_widget(
-                        Paragraph::new(card_title(view, video, index == selected)),
+                        Paragraph::new(card_title(view, video, index == selected, grid.art_cols)),
                         title,
                     );
                 }
-                let meta = Rect::new(x, y + CARD_ART_ROWS + 1, CARD_ART_COLS, 1).intersection(area);
+                let meta = Rect::new(x, y + grid.art_rows + 1, grid.art_cols, 1).intersection(area);
                 if !meta.is_empty() {
                     frame.render_widget(
-                        Paragraph::new(card_meta(view, video, page_offset + index + 1, show_views)),
+                        Paragraph::new(card_meta(
+                            view,
+                            video,
+                            page_offset + index + 1,
+                            show_views,
+                            grid.art_cols,
+                        )),
                         meta,
                     );
                 }
                 wanted.push(index);
             }
         }
+    }
+
+    for (id, png, x, y) in kitty {
+        app.kitty_covers
+            .want(id, &png, x, y, grid.art_cols, grid.art_rows);
     }
 
     // Only cards on screen ask for a cover. New cards are requested as they
@@ -273,8 +341,8 @@ fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
 /// The title row under a card's art. The selected card gets the same full-width
 /// bar as the old list rows, with the `▌` cursor; the title keeps its own
 /// colours otherwise.
-fn card_title(app: &App, video: &Video, selected: bool) -> Line<'static> {
-    let mut room = usize::from(CARD_ART_COLS);
+fn card_title(app: &App, video: &Video, selected: bool, width: u16) -> Line<'static> {
+    let mut room = usize::from(width);
     let mut spans: Vec<Span<'static>> = Vec::new();
     if selected {
         spans.push(Span::raw("▌ "));
@@ -317,9 +385,9 @@ fn card_title(app: &App, video: &Video, selected: bool) -> Line<'static> {
     let mut line = Line::from(spans);
     if selected {
         let used = line.width();
-        if used < usize::from(CARD_ART_COLS) {
+        if used < usize::from(width) {
             line.spans
-                .push(Span::raw(" ".repeat(usize::from(CARD_ART_COLS) - used)));
+                .push(Span::raw(" ".repeat(usize::from(width) - used)));
         }
         line = line.style(
             Style::default()
@@ -332,18 +400,40 @@ fn card_title(app: &App, video: &Video, selected: bool) -> Line<'static> {
 }
 
 /// The small meta row: item number, then duration and views. Numbers continue
-/// across pages, so page 2 starts at 51 with a 50-item window.
-fn card_meta(app: &App, video: &Video, number: usize, show_views: bool) -> Line<'static> {
+/// across pages, so page 2 starts at 51 with a 50-item window. The card is
+/// narrow when many fit per row, so each field is added only while it still
+/// fits: a clipped "162" without its unit would read as a lie.
+fn card_meta(
+    app: &App,
+    video: &Video,
+    number: usize,
+    show_views: bool,
+    width: u16,
+) -> Line<'static> {
+    let text = Style::default().fg(app.theme.accent);
     let mut spans = vec![
         Span::styled(number.to_string(), Style::default().fg(Color::White)),
         Span::styled(" · ", Style::default().fg(app.theme.muted)),
     ];
-    spans.extend(duration_views_spans(
-        video,
-        show_views,
-        Style::default().fg(app.theme.accent),
-        Style::default().fg(Color::White),
-    ));
+    let room = usize::from(width);
+    let mut used: usize = spans.iter().map(Span::width).sum();
+
+    let duration = format_duration(video.duration);
+    let duration_width = duration.chars().count();
+    if used + duration_width <= room {
+        used += duration_width;
+        spans.push(Span::styled(duration, text));
+    }
+    if show_views {
+        if let Some(count) = video.view_count {
+            let views = format_views(Some(count));
+            // " ~ " plus the count itself.
+            if used + 3 + views.len() <= room {
+                spans.push(Span::styled(" ~ ", Style::default().fg(Color::White)));
+                spans.push(Span::styled(views, text));
+            }
+        }
+    }
     Line::from(spans)
 }
 
@@ -353,8 +443,15 @@ fn draw_cover(frame: &mut Frame, area: Rect, image: &image::RgbaImage) {
     if area.width == 0 || area.height == 0 || image.width() == 0 || image.height() == 0 {
         return;
     }
-    let pixel =
-        |x: u32, y: u32| *image.get_pixel(x.min(image.width() - 1), y.min(image.height() - 1));
+    // The cached canvas has a fixed size, but the card's art box follows the
+    // terminal width. Map every sampled pixel back into the source so the
+    // picture is scaled, never cropped to its top-left corner.
+    let (box_w, box_h) = (u32::from(area.width), u32::from(area.height));
+    let pixel = |x: u32, y: u32| {
+        let sx = (x * image.width() / (box_w * 2)).min(image.width() - 1);
+        let sy = (y * image.height() / (box_h * 2)).min(image.height() - 1);
+        *image.get_pixel(sx, sy)
+    };
     let mut lines = Vec::with_capacity(usize::from(area.height));
     for row in 0..area.height {
         let y = u32::from(row) * 2;
@@ -1082,7 +1179,7 @@ mod tests {
             subtitle: "SEARCH · 1 RESULTS".into(),
             items: vec![Video {
                 id: "abc".into(),
-                title: "A video with a thumbnail".into(),
+                title: "Thumbnail".into(),
                 url: "https://www.youtube.com/watch?v=abc".into(),
                 channel: "Example channel".into(),
                 channel_url: None,
@@ -1102,9 +1199,14 @@ mod tests {
 
         // Left half red, right half blue, so the card must produce glyphs and
         // not just a solid run of spaces.
-        let mut image = image::RgbaImage::from_pixel(56, 16, image::Rgba([200, 30, 30, 255]));
-        for x in 28..56 {
-            for y in 0..16 {
+        let (canvas_w, canvas_h) = (CARD_ART_COLS * 2, CARD_ART_ROWS * 2);
+        let mut image = image::RgbaImage::from_pixel(
+            u32::from(canvas_w),
+            u32::from(canvas_h),
+            image::Rgba([200, 30, 30, 255]),
+        );
+        for x in u32::from(CARD_ART_COLS)..u32::from(canvas_w) {
+            for y in 0..u32::from(canvas_h) {
                 image.put_pixel(x, y, image::Rgba([30, 30, 200, 255]));
             }
         }
@@ -1115,13 +1217,16 @@ mod tests {
             .unwrap();
 
         let all = screen_text(&terminal);
-        assert!(all.contains("A video with a thumbnail"), "{all}");
+        assert!(all.contains("Thumbnail"), "{all}");
 
-        // Browse starts its content at the third row (search, rule, cards).
+        // Browse starts its content at the third row (search, rule, cards),
+        // after the grid's top padding; the grid is centred horizontally.
         let buffer = terminal.backend().buffer();
+        let grid = card_grid(Rect::new(0, 0, 150, 40));
+        let art_y = 2 + GRID_PAD_TOP;
         let mut coloured = false;
-        for y in 2..2 + CARD_ART_ROWS {
-            for x in 0..CARD_ART_COLS {
+        for y in art_y..art_y + grid.art_rows {
+            for x in grid.x..grid.x + grid.art_cols {
                 if buffer[(x, y)].bg == Color::Rgb(200, 30, 30) {
                     coloured = true;
                 }
@@ -1131,15 +1236,137 @@ mod tests {
 
         // The selected card's title wears the selection bar across the whole
         // art width, with the cursor mark in front.
-        let title_y = 2 + CARD_ART_ROWS;
+        let title_y = art_y + grid.art_rows;
         let bar = app.theme.selection_bg;
-        for x in 0..CARD_ART_COLS {
+        for x in grid.x..grid.x + grid.art_cols {
             assert_eq!(
                 buffer[(x, title_y)].bg,
                 bar,
                 "selection bar missing at column {x}: {all}"
             );
         }
+    }
+
+    #[test]
+    fn kitty_covers_are_sent_as_images_and_leave_no_block_glyphs() {
+        let backend = TestBackend::new(150, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = app();
+        app.kitty_art = true;
+        app.view = View::Browse;
+        app.feed = Feed {
+            title: "Search · rust".into(),
+            source: "https://example.com".into(),
+            kind: FeedKind::Search,
+            subtitle: "SEARCH · 1 RESULTS".into(),
+            items: vec![Video {
+                id: "abc".into(),
+                title: "Picture".into(),
+                duration: Some(600),
+                view_count: Some(42),
+                thumbnail: Some("https://i.ytimg.com/vi/abc/hq720.jpg".into()),
+                ..Video::default()
+            }],
+            notice: None,
+            auth: false,
+            fetched_at: 0,
+        };
+        app.table_state.select(Some(0));
+
+        let id = app.kitty_covers.alloc_id();
+        app.covers.insert_cover(
+            "abc".into(),
+            Cover::Kitty(crate::covers::KittyCover {
+                png: std::sync::Arc::new(vec![1, 2, 3, 4]),
+                id,
+            }),
+        );
+
+        terminal
+            .draw(|frame| draw(frame, &mut app, Instant::now()))
+            .unwrap();
+        let sent = String::from_utf8_lossy(app.kitty_covers.output()).to_string();
+        assert!(
+            sent.contains(&format!("a=T,f=100,i={id},")),
+            "cover was not transmitted: {sent}"
+        );
+        let grid = card_grid(Rect::new(0, 0, 150, 40));
+        assert!(
+            sent.contains(&format!("c={},r={}", grid.art_cols, grid.art_rows)),
+            "wrong cover box: {sent}"
+        );
+
+        // The cells under the picture stay blank so no quadrant glyph can
+        // peek out around it.
+        let all = screen_text(&terminal);
+        assert!(all.contains("Picture"), "{all}");
+        let buffer = terminal.backend().buffer();
+        let grid = card_grid(Rect::new(0, 0, 150, 40));
+        let art_y = 2 + GRID_PAD_TOP;
+        for y in art_y..art_y + grid.art_rows {
+            for x in grid.x..grid.x + grid.art_cols {
+                assert_eq!(
+                    buffer[(x, y)].symbol(),
+                    " ",
+                    "block glyph under the picture at ({x}, {y})"
+                );
+            }
+        }
+
+        // A steady frame transfers and places nothing.
+        std::mem::take(app.kitty_covers.output());
+        terminal
+            .draw(|frame| draw(frame, &mut app, Instant::now()))
+            .unwrap();
+        assert!(app.kitty_covers.output().is_empty());
+    }
+
+    #[test]
+    fn an_overlay_takes_the_cover_pictures_off_screen() {
+        let backend = TestBackend::new(150, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = app();
+        app.kitty_art = true;
+        app.view = View::Browse;
+        app.feed = Feed {
+            title: "Search · rust".into(),
+            source: "https://example.com".into(),
+            kind: FeedKind::Search,
+            subtitle: "SEARCH · 1 RESULTS".into(),
+            items: vec![Video {
+                id: "abc".into(),
+                title: "A video".into(),
+                thumbnail: Some("https://example.com/thumb.jpg".into()),
+                ..Video::default()
+            }],
+            notice: None,
+            auth: false,
+            fetched_at: 0,
+        };
+        app.table_state.select(Some(0));
+        let id = app.kitty_covers.alloc_id();
+        app.covers.insert_cover(
+            "abc".into(),
+            Cover::Kitty(crate::covers::KittyCover {
+                png: std::sync::Arc::new(vec![1, 2, 3, 4]),
+                id,
+            }),
+        );
+        terminal
+            .draw(|frame| draw(frame, &mut app, Instant::now()))
+            .unwrap();
+        assert!(!app.kitty_covers.output().is_empty());
+
+        // Opening the quality picker hides the grid, so the placement is
+        // deleted while the image stays cached for when the panel closes.
+        std::mem::take(app.kitty_covers.output());
+        app.overlay = Some(Overlay::Quality { index: 0 });
+        terminal
+            .draw(|frame| draw(frame, &mut app, Instant::now()))
+            .unwrap();
+        let sent = String::from_utf8_lossy(app.kitty_covers.output()).to_string();
+        assert!(sent.contains(&format!("a=d,d=i,i={id}")), "{sent}");
+        assert!(!sent.contains("f=100"), "image was re-sent: {sent}");
     }
 
     #[test]
@@ -1258,7 +1485,9 @@ mod tests {
 
     #[test]
     fn watch_later_and_liked_feeds_hide_view_counts() {
-        let backend = TestBackend::new(120, 40);
+        // Wide enough that a normal feed's card shows its view count; the
+        // hidden-count feeds must drop it even here.
+        let backend = TestBackend::new(200, 40);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = app();
         app.view = View::Browse;
@@ -1269,7 +1498,7 @@ mod tests {
             subtitle: "WATCH LATER".into(),
             items: vec![Video {
                 id: "wl1".into(),
-                title: "A watch later video".into(),
+                title: "Watch later".into(),
                 view_count: Some(123_456),
                 ..Video::default()
             }],
@@ -1284,12 +1513,10 @@ mod tests {
             .draw(|frame| draw(frame, &mut app, Instant::now()))
             .unwrap();
         let all = screen_text(&terminal);
-        assert!(
-            !all.contains("123.5K"),
-            "watch later must hide views: {all}"
-        );
-        assert!(!all.contains("123K"), "watch later must hide views: {all}");
-        assert!(all.contains("A watch later video"), "{all}");
+        // The card is narrow, so the meta row may clip the count; the
+        // visible prefix is what matters.
+        assert!(!all.contains("123.5"), "watch later must hide views: {all}");
+        assert!(all.contains("Watch later"), "{all}");
 
         // Liked videos hide it too.
         app.feed.source = "https://www.youtube.com/playlist?list=LL".into();
@@ -1297,7 +1524,7 @@ mod tests {
             .draw(|frame| draw(frame, &mut app, Instant::now()))
             .unwrap();
         let all = screen_text(&terminal);
-        assert!(!all.contains("123.5K"), "liked must hide views: {all}");
+        assert!(!all.contains("123.5"), "liked must hide views: {all}");
 
         // A normal feed keeps the column.
         app.feed.source = "https://www.youtube.com/feed/subscriptions".into();
@@ -1305,7 +1532,7 @@ mod tests {
             .draw(|frame| draw(frame, &mut app, Instant::now()))
             .unwrap();
         let all = screen_text(&terminal);
-        assert!(all.contains("123.5K"), "other feeds keep views: {all}");
+        assert!(all.contains("123.5"), "other feeds keep views: {all}");
     }
 
     #[test]
@@ -1343,12 +1570,12 @@ mod tests {
         app.store.queue = vec![
             Video {
                 id: "a".into(),
-                title: "First queued video".into(),
+                title: "First".into(),
                 ..Video::default()
             },
             Video {
                 id: "b".into(),
-                title: "Second queued video".into(),
+                title: "Second".into(),
                 ..Video::default()
             },
         ];
@@ -1359,8 +1586,8 @@ mod tests {
             .draw(|frame| draw(frame, &mut app, Instant::now()))
             .unwrap();
         let all = screen_text(&terminal);
-        assert!(all.contains("First queued video"), "{all}");
-        assert!(all.contains("Second queued video"), "{all}");
+        assert!(all.contains("First"), "{all}");
+        assert!(all.contains("Second"), "{all}");
         // The banner names the keys that edit and play the queue.
         assert!(all.contains("J/K"), "queue banner: {all}");
         assert!(all.contains("play from here"), "queue banner: {all}");

@@ -32,6 +32,7 @@ impl Paths {
             &self.data_dir,
             &self.cache_dir,
             &self.thumb_cache_dir(),
+            &self.thumbnail_hd_dir(),
         ] {
             fs::create_dir_all(dir)
                 .with_context(|| format!("could not create directory {}", dir.display()))?;
@@ -55,20 +56,36 @@ impl Paths {
         self.cache_dir.join("thumbs")
     }
 
+    /// Full-resolution PNGs for terminals that show real pictures. Kept apart
+    /// from `thumbs/` because those files are tiny block canvases, and serving
+    /// one to the graphics protocol would cap the quality at 320×180.
+    pub fn thumbnail_hd_dir(&self) -> PathBuf {
+        self.cache_dir.join("thumbs_hd")
+    }
+
     /// Cached thumbnail file for a video id.
     pub fn thumbnail_file(&self, id: &str) -> PathBuf {
-        let safe: String = id
-            .chars()
-            .map(|character| {
-                if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
-                    character
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        self.thumb_cache_dir().join(format!("{safe}.img"))
+        self.thumb_cache_dir().join(format!("{}.img", safe_id(id)))
     }
+
+    /// Cached card-sized PNG for a video id.
+    pub fn kitty_thumbnail_file(&self, id: &str) -> PathBuf {
+        self.thumbnail_hd_dir().join(format!("{}.png", safe_id(id)))
+    }
+}
+
+/// A video id is already URL-safe, but cache file names must not escape the
+/// cache directory whatever a feed hands us.
+fn safe_id(id: &str) -> String {
+    id.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,5 +206,22 @@ mod tests {
         assert_eq!(config.player, "mpv");
         assert_eq!(config.results, 500);
         assert!(config.cookies_browser.is_none());
+    }
+
+    #[test]
+    fn hd_thumbnails_live_beside_but_apart_from_block_canvases() {
+        let paths = Paths {
+            config_dir: PathBuf::from("/c"),
+            data_dir: PathBuf::from("/d"),
+            cache_dir: PathBuf::from("/cache"),
+        };
+        assert_eq!(
+            paths.thumbnail_file("a/b"),
+            PathBuf::from("/cache/thumbs/a_b.img")
+        );
+        assert_eq!(
+            paths.kitty_thumbnail_file("a/b"),
+            PathBuf::from("/cache/thumbs_hd/a_b.png")
+        );
     }
 }

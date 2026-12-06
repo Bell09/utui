@@ -1,5 +1,5 @@
 use crate::config::{Config, Paths};
-use crate::covers::{CoverCache, CoverRequest};
+use crate::covers::{Cover, CoverCache, CoverRequest, KittyCover};
 use crate::store::{RememberedFeed, Store};
 use crate::sync::SyncAction;
 use crate::theme::Theme;
@@ -20,8 +20,11 @@ const TOAST_LIFETIME: Duration = Duration::from_secs(5);
 const MAX_FEED_STACK: usize = 16;
 
 /// Feed cards keep their covers in a bounded cache: far more than one feed's
-/// page, so scrolling and paging reuse pictures, but never unbounded.
+/// page, so scrolling and paging reuse pictures, but never unbounded. Kitty
+/// covers are a few hundred kilobytes each, so the byte budget bites long
+/// before the entry cap.
 const MAX_COVERS: usize = 180;
+const MAX_COVER_BYTES: usize = 24 * 1024 * 1024;
 
 /// At most this many cover requests wait for the downloader. Visible cards
 /// refill the queue as they scroll into view.
@@ -313,7 +316,7 @@ pub enum Msg {
     },
     Cover {
         id: String,
-        result: Result<image::RgbaImage, String>,
+        result: Result<crate::thumb::CardImage, String>,
     },
     SyncDone {
         video_id: String,
@@ -435,6 +438,12 @@ pub struct App {
     /// Home-menu key of the feed currently loading, for last-feed memory.
     home_origin: Option<&'static str>,
     pub covers: CoverCache,
+    /// Whether feed covers are drawn as real terminal images (Kitty graphics
+    /// protocol). Off until `run_tui` asks, so tests never depend on the
+    /// ambient terminal.
+    pub kitty_art: bool,
+    /// Tracks which cover images the terminal holds and where they are shown.
+    pub kitty_covers: crate::kitty_art::CoverPlacer,
     /// Cards per row in the feed grid, updated by the renderer each frame so
     /// vertical movement can step a whole row.
     pub grid_columns: usize,
@@ -493,7 +502,9 @@ impl App {
             quit: false,
             last_search: None,
             home_origin: None,
-            covers: CoverCache::new(MAX_COVERS),
+            covers: CoverCache::new(MAX_COVERS, MAX_COVER_BYTES),
+            kitty_art: false,
+            kitty_covers: crate::kitty_art::CoverPlacer::new(),
             grid_columns: 1,
             fetch_id: 0,
             download_id: 0,
@@ -572,6 +583,13 @@ impl App {
         self.pending_effect.take()
     }
 
+    /// Put the cache in charge of the terminal's inline images when it speaks
+    /// the Kitty graphics protocol. Detection lives in `kitty_art` so the
+    /// event loop (and tests) can stay environment-independent.
+    pub fn enable_kitty_cards(&mut self) {
+        self.kitty_art = crate::kitty_art::cards_enabled();
+    }
+
     /// Ask for a cover for the card at `index`, unless it is already queued,
     /// loading, failed, or cached. Idempotent, so the UI can call it for every
     /// visible card on each frame.
@@ -595,6 +613,8 @@ impl App {
             id: id.clone(),
             url,
             path: self.paths.thumbnail_file(&id),
+            kitty_path: self.paths.kitty_thumbnail_file(&id),
+            kitty: self.kitty_art,
         });
     }
 
@@ -1811,7 +1831,23 @@ impl App {
             Msg::DownloadProgress { id, percent } => self.update_download_percent(id, percent),
             Msg::DownloadDone { id, ok, message } => self.finish_download(id, ok, message),
             Msg::Cover { id, result } => match result {
-                Ok(image) => self.covers.insert_ready(id, image),
+                Ok(card) => {
+                    let dropped = match card {
+                        crate::thumb::CardImage::Blocks(image) => {
+                            self.covers.insert_ready(id, image)
+                        }
+                        crate::thumb::CardImage::Kitty(png) => {
+                            let cover_id = self.kitty_covers.alloc_id();
+                            self.covers
+                                .insert_cover(id, Cover::Kitty(KittyCover { png, id: cover_id }))
+                        }
+                    };
+                    // Terminal memory follows the cache's bound: free every
+                    // image the cache pushed out.
+                    for cover in dropped {
+                        self.kitty_covers.forget(cover.id);
+                    }
+                }
                 Err(_) => self.covers.mark_failed(id),
             },
             Msg::SyncDone {

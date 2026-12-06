@@ -17,7 +17,7 @@ One native binary. No shell scripts, no `fzf`, no `jq`.
 |---------|-------------|
 | **Native TUI** | Clean terminal palette + one accent color |
 | **Fast search** | Single `yt-dlp` call, 10-minute cache |
-| **Thumbnail cards** | Cover art + title grid, drawn with unicode blocks in any terminal |
+| **Thumbnail cards** | Cover art + title grid: real high-resolution images in Kitty, WezTerm, Ghostty and Konsole, unicode blocks everywhere else |
 | **Filters** | `:today` `:4k` `:live` `:newest` and more |
 | **Feeds** | My Feeds, Subscriptions, Watch Later, Liked (cookie-backed) |
 | **Playback** | Video or audio-only via `mpv` |

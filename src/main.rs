@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod covers;
+mod kitty_art;
 mod setup;
 mod store;
 mod sync;
@@ -16,7 +17,7 @@ use clap::{Parser, Subcommand};
 use config::Config;
 use crossterm::event::{self, Event};
 use serde::Serialize;
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal, Write};
 use std::process::{Command as StdCommand, Stdio};
 use std::time::{Duration, Instant};
 use store::Store;
@@ -206,6 +207,9 @@ async fn run_json(cli: &Cli, config: &Config, paths: &config::Paths) -> Result<(
 async fn run_tui(app: &mut App) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let mut terminal = ratatui::init();
+    // Kitty, WezTerm, Ghostty and Konsole show feed covers as real pictures;
+    // everywhere else the cards keep their quadrant-block art.
+    app.enable_kitty_cards();
     // Fetch the signed-in account name in the background for the header.
     if let Some(browser) = app.config.cookies_browser.clone() {
         let tx = tx.clone();
@@ -282,6 +286,9 @@ async fn run_tui(app: &mut App) -> Result<()> {
                         let outcome = play_media(&app.config, &videos, audio);
                         terminal = ratatui::init();
                         terminal.clear()?;
+                        // The old alternate screen took its inline images
+                        // with it, so the placer must send them afresh.
+                        app.kitty_covers.reset();
                         match outcome {
                             Ok(()) => {
                                 let message = if videos.len() == 1 {
@@ -362,9 +369,14 @@ async fn run_tui(app: &mut App) -> Result<()> {
                 };
                 let tx = tx.clone();
                 active_covers.push(tokio::spawn(async move {
-                    let result = thumb::load_card(&request.url, &request.path)
-                        .await
-                        .map_err(|error| error.to_string());
+                    let result = thumb::load_card(
+                        &request.url,
+                        &request.path,
+                        &request.kitty_path,
+                        request.kitty,
+                    )
+                    .await
+                    .map_err(|error| error.to_string());
                     let _ = tx.send(Msg::Cover {
                         id: request.id,
                         result,
@@ -386,6 +398,19 @@ async fn run_tui(app: &mut App) -> Result<()> {
             };
             if dirty || last_draw.elapsed() >= tick {
                 terminal.draw(|frame| ui::draw(frame, app, Instant::now()))?;
+                // Feed covers travel as escape bytes after the frame: the
+                // picture floats above the cells ratatui keeps drawing. A
+                // steady screen queues nothing at all.
+                if !app.kitty_covers.output().is_empty() {
+                    let mut out = io::stdout();
+                    out.write_all(app.kitty_covers.output())?;
+                    out.flush()?;
+                    let queued = app.kitty_covers.output();
+                    queued.clear();
+                    // A new cover is a few hundred KB; do not keep that much
+                    // buffer around between frames.
+                    queued.shrink_to(16 * 1024);
+                }
                 dirty = false;
                 last_draw = Instant::now();
             }
@@ -398,6 +423,16 @@ async fn run_tui(app: &mut App) -> Result<()> {
     }
     .await;
 
+    // Delete the inline images this run sent before leaving the alternate
+    // screen, where they live. Other programs' images are left alone.
+    if app.kitty_covers.ever_sent() {
+        let covers = app.kitty_covers.cleanup();
+        if !covers.is_empty() {
+            let mut out = io::stdout();
+            let _ = out.write_all(&covers);
+            let _ = out.flush();
+        }
+    }
     ratatui::restore();
     if let Err(error) = app.persist() {
         eprintln!("utui: could not save library: {error}");
