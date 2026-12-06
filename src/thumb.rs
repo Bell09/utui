@@ -1,45 +1,46 @@
-//! Thumbnail fetching, caching, and terminal image protocol detection.
+//! Feed-card cover fetching, caching, and decoding.
 //!
-//! Thumbnails are downloaded once into the cache directory and decoded into an
-//! `image::DynamicImage`. Rendering is handled by `ratatui-image`, which picks
-//! the best available graphics protocol (kitty, sixel, iTerm2) and falls back
-//! to unicode half-blocks on terminals without one.
+//! Cards are drawn with unicode quadrant blocks, so every cover is decoded
+//! once into the exact pixel canvas used on screen: 2×2 pixels per terminal
+//! cell. That is a few kilobytes per card, which keeps a full page of
+//! thumbnails cheap. The same small canvas works in every terminal, with no
+//! image protocol to negotiate.
 
 use anyhow::{Context, Result};
-use image::DynamicImage;
-use ratatui_image::picker::Picker;
+use image::RgbaImage;
+use std::borrow::Cow;
 use std::path::Path;
 
-/// Every thumbnail is normalized to this pixel size. Feeds serve different
-/// artwork sizes (the home feed and playlist entries do not agree), so
-/// without this the details pane would draw them at different sizes.
-const THUMB_WIDTH: u32 = 480;
-const THUMB_HEIGHT: u32 = 270;
+/// Art box of one card, in terminal cells.
+pub const CARD_ART_COLS: u16 = 28;
+pub const CARD_ART_ROWS: u16 = 8;
 
-/// Build a picker by querying the terminal, falling back to half-blocks when
-/// no graphics protocol or font size can be detected.
-pub fn picker() -> Picker {
-    Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks())
-}
+/// Quadrant blocks split a cell 2×2, so the canvas is twice the cell box.
+const CARD_PX_WIDTH: u32 = CARD_ART_COLS as u32 * 2;
+const CARD_PX_HEIGHT: u32 = CARD_ART_ROWS as u32 * 2;
 
-/// A picker that always uses unicode half-blocks. Used by tests and any
-/// headless path that cannot query the terminal.
-#[cfg(test)]
-pub fn halfblocks_picker() -> Picker {
-    Picker::halfblocks()
-}
+/// The card's *visual* aspect: cells are roughly 1:2, so a 28×8 cell box is
+/// 1.75:1 on screen. Covers are cropped to this before the canvas stretch.
+const CARD_ASPECT: f64 = CARD_ART_COLS as f64 / (CARD_ART_ROWS as f64 * 2.0);
 
 /// Thumbnail cache files (one per video) stay bounded too — beyond this
 /// count the oldest images are dropped on each write.
 const MAX_THUMB_CACHE_FILES: usize = 200;
 
-/// Load a thumbnail from the on-disk cache, downloading and decoding it on a
-/// cache miss.
-pub async fn load(url: &str, cache_path: &Path) -> Result<DynamicImage> {
+/// Load a card cover from the on-disk cache, downloading and decoding it on a
+/// cache miss. The result is already sized for the block-art canvas.
+pub async fn load_card(url: &str, cache_path: &Path) -> Result<RgbaImage> {
     let bytes = match tokio::fs::read(cache_path).await {
         Ok(bytes) => bytes,
         Err(_) => {
-            let bytes = download(url).await?;
+            let small = card_url(url);
+            let bytes = match download(small.as_ref()).await {
+                Ok(bytes) => bytes,
+                // A missing mqdefault still has the larger still yt-dlp gave
+                // us, so a card is never blank for want of one variant.
+                Err(_) if small.as_ref() != url => download(url).await?,
+                Err(error) => return Err(error),
+            };
             if let Some(parent) = cache_path.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
@@ -60,35 +61,53 @@ pub async fn load(url: &str, cache_path: &Path) -> Result<DynamicImage> {
     .context("thumbnail decoding task failed")?
 }
 
-/// Crop an image to a 16:9 box and scale it to the fixed thumbnail size, so
-/// every feed draws its artwork at exactly the same dimensions.
-fn normalize(image: DynamicImage) -> DynamicImage {
+/// Ask YouTube for its small 16:9 still instead of the 1280×720 one yt-dlp
+/// reports. Cards are 28 cells wide, so the extra pixels would only be
+/// decoded and thrown away. Signed `i.ytimg.com` URLs keep their path token
+/// in the signature, so the unsigned `mqdefault.jpg` form is used instead.
+fn card_url(url: &str) -> Cow<'_, str> {
+    let Some(rest) = url.strip_prefix("https://i.ytimg.com/vi/") else {
+        return Cow::Borrowed(url);
+    };
+    let Some((id, _)) = rest.split_once('/') else {
+        return Cow::Borrowed(url);
+    };
+    if id.is_empty() {
+        return Cow::Borrowed(url);
+    }
+    Cow::Owned(format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"))
+}
+
+/// Centre-crop to the card's visual aspect, then scale onto the block canvas.
+/// The canvas is twice as wide as the picture looks, because quadrant blocks
+/// map two canvas pixels into each (roughly 1:2) cell axis.
+fn normalize(image: image::DynamicImage) -> RgbaImage {
     let (width, height) = (image.width(), image.height());
     if width == 0 || height == 0 {
-        return image;
+        return image.into_rgba8();
     }
-    // Centre-crop to 16:9, then scale to the fixed size.
-    let target = THUMB_WIDTH as f64 / THUMB_HEIGHT as f64;
-    let current = width as f64 / height as f64;
-    let (crop_width, crop_height) = if current > target {
-        let w = (height as f64 * target).round() as u32;
-        (w.min(width), height)
+    let current = f64::from(width) / f64::from(height);
+    let (crop_width, crop_height) = if current > CARD_ASPECT {
+        let w = (f64::from(height) * CARD_ASPECT).round() as u32;
+        (w.clamp(1, width), height)
     } else {
-        let h = (width as f64 / target).round() as u32;
-        (width, h.min(height))
+        let h = (f64::from(width) / CARD_ASPECT).round() as u32;
+        (width, h.clamp(1, height))
     };
     let x = (width - crop_width) / 2;
     let y = (height - crop_height) / 2;
-    image.crop_imm(x, y, crop_width, crop_height).resize_exact(
-        THUMB_WIDTH,
-        THUMB_HEIGHT,
-        image::imageops::FilterType::Triangle,
-    )
+    image
+        .crop_imm(x, y, crop_width, crop_height)
+        .resize_exact(
+            CARD_PX_WIDTH,
+            CARD_PX_HEIGHT,
+            image::imageops::FilterType::Triangle,
+        )
+        .into_rgba8()
 }
 
-/// One HTTP client for every thumbnail. The first download builds it, later
-/// ones reuse its connection pool — no new socket, TLS session, or pool per
-/// image, which keeps both memory and handshake churn flat.
+/// One HTTP client for every cover. The first download builds it, later ones
+/// reuse its connection pool — no new socket, TLS session, or pool per image.
 fn http_client() -> Result<&'static reqwest::Client> {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     if let Some(client) = CLIENT.get() {
@@ -122,7 +141,7 @@ mod tests {
     use super::*;
     use image::Rgba;
 
-    fn image(width: u32, height: u32) -> DynamicImage {
+    fn image(width: u32, height: u32) -> image::DynamicImage {
         image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(
             width,
             height,
@@ -131,12 +150,11 @@ mod tests {
     }
 
     #[test]
-    fn normalize_scales_every_source_to_the_same_size() {
-        // Feeds serve different artwork sizes; all must land on one box.
-        for (width, height) in [(480u32, 270u32), (720, 404), (336, 188), (640, 480)] {
+    fn normalize_scales_every_source_to_the_card_canvas() {
+        for (width, height) in [(1280u32, 720u32), (480, 360), (320, 180), (640, 480)] {
             let out = normalize(image(width, height));
-            assert_eq!(out.width(), THUMB_WIDTH, "width for {width}x{height}");
-            assert_eq!(out.height(), THUMB_HEIGHT, "height for {width}x{height}");
+            assert_eq!(out.width(), CARD_PX_WIDTH, "width for {width}x{height}");
+            assert_eq!(out.height(), CARD_PX_HEIGHT, "height for {width}x{height}");
         }
     }
 
@@ -145,5 +163,22 @@ mod tests {
         let out = normalize(image(0, 0));
         assert_eq!(out.width(), 0);
         assert_eq!(out.height(), 0);
+    }
+
+    #[test]
+    fn youtube_thumbnails_use_the_small_still() {
+        assert_eq!(
+            card_url("https://i.ytimg.com/vi/abc_DEF-1/hq720.jpg?sqp=sig&rs=more"),
+            "https://i.ytimg.com/vi/abc_DEF-1/mqdefault.jpg"
+        );
+        // Other hosts, and URLs without a video id, are left untouched.
+        assert_eq!(
+            card_url("https://example.com/thumb.jpg"),
+            "https://example.com/thumb.jpg"
+        );
+        assert_eq!(
+            card_url("https://i.ytimg.com/vi/"),
+            "https://i.ytimg.com/vi/"
+        );
     }
 }

@@ -11,10 +11,9 @@ use tokio::process::Command;
 const VIEW_FILL_MAX: usize = 60;
 const VIEW_FILL_CONCURRENCY: usize = 8;
 const VIEW_FILL_BUDGET: Duration = Duration::from_secs(12);
-/// The details pane clips descriptions to its column width, and list rows
-/// never show them at all. Keeping only the visible prefix means feeds,
-/// saved videos and the on-disk state file stay small even when YouTube
-/// returns a multi-kilobyte description.
+/// Feed cards never show descriptions, and the saved state file holds many of
+/// them. Keeping only a short prefix means feeds, saved videos and the on-disk
+/// state stay small even when YouTube returns a multi-kilobyte description.
 const MAX_DESCRIPTION_WIDTH: usize = 600;
 /// The WEB client version the player endpoint expects.
 const INNERTUBE_CLIENT: &str = "2.20241126.01.00";

@@ -42,70 +42,6 @@ pub fn format_views(views: Option<u64>) -> String {
     }
 }
 
-/// Human-friendly age, based on whole seconds.
-pub fn relative_time(timestamp: Option<i64>) -> String {
-    relative_time_at(timestamp, now_unix())
-}
-
-pub fn relative_time_at(timestamp: Option<i64>, now: i64) -> String {
-    let Some(timestamp) = timestamp.filter(|timestamp| *timestamp > 0) else {
-        return "unknown".to_string();
-    };
-    let delta = now.saturating_sub(timestamp);
-    if delta < 0 {
-        return "scheduled".to_string();
-    }
-    let minute = 60;
-    let hour = 60 * minute;
-    let day = 24 * hour;
-    let week = 7 * day;
-    let month = 30 * day;
-    let year = 365 * day;
-
-    if delta < minute {
-        "just now".to_string()
-    } else if delta < hour {
-        format!("{}m ago", delta / minute)
-    } else if delta < day {
-        format!("{}h ago", delta / hour)
-    } else if delta < week {
-        format!("{}d ago", delta / day)
-    } else if delta < month {
-        format!("{}w ago", delta / week)
-    } else if delta < year {
-        format!("{}mo ago", delta / month)
-    } else {
-        format!("{}y ago", delta / year)
-    }
-}
-
-/// UTC calendar date derived from a Unix timestamp.
-pub fn format_date(timestamp: Option<i64>) -> String {
-    let Some(timestamp) = timestamp.filter(|timestamp| *timestamp > 0) else {
-        return "unknown".to_string();
-    };
-    let days = timestamp.div_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
-fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let day_of_era = z - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let mut year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    if month <= 2 {
-        year += 1;
-    }
-    (year, month, day)
-}
-
 /// Clip a string to a display width, using an ellipsis when needed.
 pub fn truncate(value: &str, max_width: usize) -> String {
     if max_width == 0 {
@@ -264,12 +200,6 @@ mod tests {
     }
 
     #[test]
-    fn formats_dates() {
-        assert_eq!(format_date(Some(0)), "unknown");
-        assert_eq!(format_date(Some(1_767_225_600)), "2026-01-01");
-    }
-
-    #[test]
     fn parses_progress() {
         assert_eq!(
             parse_percent("[download]  42.7% of 10.00MiB at 1.00MiB/s ETA 00:05"),
@@ -283,14 +213,6 @@ mod tests {
         assert_eq!(truncate("hello", 10), "hello");
         assert_eq!(truncate("hello world", 6), "hello…");
         assert_eq!(truncate("日本語", 4), "日…");
-    }
-
-    #[test]
-    fn relative_ages() {
-        let now = 1_700_000_000;
-        assert_eq!(relative_time_at(Some(now - 30), now), "just now");
-        assert_eq!(relative_time_at(Some(now - 120), now), "2m ago");
-        assert_eq!(relative_time_at(Some(now - 7_200), now), "2h ago");
     }
 
     #[test]

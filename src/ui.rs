@@ -1,18 +1,15 @@
 use crate::app::{
-    visible_home_items, App, FeedKind, HomeItem, Overlay, ThumbnailState, ToastKind, View,
-    QUALITIES,
+    visible_home_items, App, FeedKind, HomeItem, Overlay, ToastKind, View, QUALITIES,
 };
 use crate::theme::Theme;
-use crate::util::{format_date, format_duration, format_views, relative_time, truncate};
+use crate::thumb::{CARD_ART_COLS, CARD_ART_ROWS};
+use crate::util::{format_duration, format_views, truncate};
 use crate::yt::{self, Video};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{
-    Block, Cell, Clear, List, ListItem, ListState, Padding, Paragraph, Row, Table, Wrap,
-};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap};
 use ratatui::Frame;
-use ratatui_image::StatefulImage;
 use std::time::Instant;
 
 /// The decorative underline motif under the search input.
@@ -115,26 +112,13 @@ fn draw_browse(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
     draw_feed_content(frame, area, app, now);
 }
 
+/// One card's footprint: the art box plus a title row, a meta row, and a
+/// blank row that separates it from the card below.
+const CARD_WIDTH: u16 = CARD_ART_COLS + 2;
+const CARD_HEIGHT: u16 = CARD_ART_ROWS + 3;
+
 fn draw_feed_content(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
-    // List plus preview only; chrome lives in the search, feed-bar, and
-    // status rows.
-    let selected = app.selected_video().cloned();
-
-    if area.width >= 88 {
-        let columns = Layout::horizontal([Constraint::Percentage(64), Constraint::Percentage(36)])
-            .split(area);
-        draw_list(frame, columns[0], app, now);
-        if let Some(video) = selected {
-            draw_details(frame, columns[1], app, &video);
-        }
-    } else {
-        draw_list(frame, area, app, now);
-    }
-}
-
-/// Width of the duration/views field, measured from its rendered spans.
-fn duration_views_width(spans: &[Span]) -> usize {
-    spans.iter().map(|span| span.content.chars().count()).sum()
+    draw_cards(frame, area, app, now);
 }
 
 /// "19:56 ~ 964.9K" — duration and view count in one field, with the separator
@@ -159,16 +143,10 @@ fn duration_views_spans(
     }
 }
 
-fn draw_list(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
-    if app.feed.items.is_empty() {
-        draw_empty(frame, area, app, now);
-        return;
-    }
-
-    // A paged feed wears a one-row banner naming the window — which page is
-    // open.
-    // The play queue wears one naming the keys that edit and play it.
-    let area = if app.feed_page > 1 {
+/// A one-row banner for paged feeds and the play queue, naming the window or
+/// the keys that edit the queue. Returns the area left for the cards.
+fn feed_banner(frame: &mut Frame, area: Rect, app: &App) -> Rect {
+    if app.feed_page > 1 {
         let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
         let banner = Line::from(vec![
             Span::styled(" page ", Style::default().fg(app.theme.muted)),
@@ -197,128 +175,256 @@ fn draw_list(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
         rows[1]
     } else {
         area
-    };
+    }
+}
 
-    // Numbering runs continuously across pages — page 1 ends at 50, page 2
-    // starts at 51 — so the number column widens on its own once a window
-    // passes 99 or 999.
+/// Render the feed as a grid of thumbnail cards: a small cover, the title
+/// underneath, and a number/duration/views meta row. The viewport follows the
+/// selection, so `j`/`k` scroll the grid one card at a time.
+fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
+    if app.feed.items.is_empty() {
+        draw_empty(frame, area, app, now);
+        return;
+    }
+    let area = feed_banner(frame, area, app);
+
+    let columns = usize::from((area.width / CARD_WIDTH).max(1));
+    // Vertical movement steps a whole row, so the key map needs the width of
+    // the grid the user is looking at.
+    app.grid_columns = columns;
+    let total_rows = app.feed.items.len().div_ceil(columns);
+    let visible_rows = usize::from((area.height / CARD_HEIGHT).max(1));
+    let selected = app
+        .table_state
+        .selected()
+        .unwrap_or(0)
+        .min(app.feed.items.len() - 1);
+    let selected_row = selected / columns;
+    // Keep the selected card roughly centered, clamped to the ends, without
+    // storing a scroll position that could drift from the selection.
+    let first_row = selected_row
+        .saturating_sub(visible_rows / 2)
+        .min(total_rows.saturating_sub(visible_rows));
+
     let page_offset = app.feed_page.saturating_sub(1) * app.config.results;
-    let number_width = (page_offset + app.feed.items.len())
-        .to_string()
-        .len()
-        .max(2);
+    let show_views = !app.feed_hides_view_counts();
+    let mut wanted: Vec<usize> = Vec::new();
 
-    // Duration and views share one right-hand column, e.g. "19:56 ~ 964.9K".
-    // Watch Later and Liked feeds have no view counts, so those rows show the
-    // duration alone. The column is sized to the widest entry in the feed so
-    // the title keeps as much room as possible.
-    let show_views = area.width >= 58 && !app.feed_hides_view_counts();
-    let selected = app.table_state.selected();
-    let spans_for = |video: &Video, is_selected: bool| {
-        // On the selected row the text inherits the highlight colours, as in
-        // utmusix; other rows keep the key colour from the status guide.
-        if is_selected {
-            duration_views_spans(video, show_views, Style::default(), Style::default())
-        } else {
-            duration_views_spans(
-                video,
-                show_views,
-                Style::default().fg(app.theme.accent),
-                Style::default().fg(Color::White),
-            )
-        }
-    };
-    let meta_width = app
-        .feed
-        .items
-        .iter()
-        .map(|video| duration_views_width(&spans_for(video, false)))
-        .max()
-        .unwrap_or(7)
-        .max(7) as u16;
-
-    let widths = vec![
-        Constraint::Length(number_width as u16),
-        Constraint::Fill(1),
-        Constraint::Length(meta_width),
-    ];
-
-    let title_width = area
-        .width
-        .saturating_sub(number_width as u16 + meta_width + 4) as usize;
-
-    let rows: Vec<Row> = app
-        .feed
-        .items
-        .iter()
-        .enumerate()
-        .map(|(index, video)| {
-            let is_selected = selected == Some(index);
-            // Everything on the highlighted row leaves its foreground unset
-            // so it inherits the bar's text colour, utmusix-style.
-            let plain = || {
-                if is_selected {
-                    Style::default()
-                } else {
-                    Style::default().fg(app.theme.accent2)
+    {
+        let view = &*app;
+        for row in first_row..total_rows {
+            let y = area.y + ((row - first_row) * usize::from(CARD_HEIGHT)) as u16;
+            if y >= area.bottom() {
+                break;
+            }
+            for column in 0..columns {
+                let index = row * columns + column;
+                if index >= view.feed.items.len() {
+                    break;
                 }
-            };
-            let badge = |text: &'static str, color: Color| {
-                Span::styled(
-                    text,
-                    if is_selected {
-                        Style::default()
-                    } else {
-                        Style::default().fg(color)
-                    },
-                )
-            };
-            let mut title_spans = vec![Span::styled(
-                truncate(&video.title, title_width.max(8)),
-                plain(),
-            )];
-            if video.is_live() {
-                title_spans.push(badge(" live", app.theme.error));
-            }
-            if app.store.is_liked(&video.id) {
-                title_spans.push(badge(" ♥", app.theme.error));
-            }
-            if app.store.is_watch_later(&video.id) {
-                title_spans.push(badge(" »", app.theme.warn));
-            }
-            if app.store.is_saved(&video.id) {
-                title_spans.push(badge(" ·", app.theme.accent));
-            }
+                let x = area.x + (column * usize::from(CARD_WIDTH)) as u16;
+                if x >= area.right() {
+                    break;
+                }
+                let video = &view.feed.items[index];
 
-            let cells = vec![
-                Cell::from(Span::styled(
-                    format!("{:width$}", page_offset + index + 1, width = number_width),
-                    if is_selected {
-                        Style::default()
+                // A card on the last visible row may only partly fit; clip
+                // every piece to the grid area so nothing is drawn past the
+                // terminal buffer.
+                let art = Rect::new(x, y, CARD_ART_COLS, CARD_ART_ROWS).intersection(area);
+                if !art.is_empty() {
+                    if let Some(image) = view.covers.image(&video.id) {
+                        draw_cover(frame, art, image);
                     } else {
-                        Style::default().fg(Color::White)
-                    },
-                )),
-                Cell::from(Line::from(title_spans)),
-                Cell::from(
-                    Text::from(Line::from(spans_for(video, is_selected)))
-                        .alignment(Alignment::Right),
-                ),
-            ];
-            Row::new(cells)
-        })
-        .collect();
+                        let mark = Rect::new(x, y, 1, 1).intersection(area);
+                        frame.render_widget(
+                            Paragraph::new("▧").style(Style::default().fg(view.theme.muted)),
+                            mark,
+                        );
+                    }
+                }
 
-    let table = Table::new(rows, widths)
-        .column_spacing(1)
-        .highlight_symbol("▌ ")
-        .row_highlight_style(
+                let title = Rect::new(x, y + CARD_ART_ROWS, CARD_ART_COLS, 1).intersection(area);
+                if !title.is_empty() {
+                    frame.render_widget(
+                        Paragraph::new(card_title(view, video, index == selected)),
+                        title,
+                    );
+                }
+                let meta = Rect::new(x, y + CARD_ART_ROWS + 1, CARD_ART_COLS, 1).intersection(area);
+                if !meta.is_empty() {
+                    frame.render_widget(
+                        Paragraph::new(card_meta(view, video, page_offset + index + 1, show_views)),
+                        meta,
+                    );
+                }
+                wanted.push(index);
+            }
+        }
+    }
+
+    // Only cards on screen ask for a cover. New cards are requested as they
+    // scroll in; everything already requested keeps loading in the background.
+    for index in wanted {
+        app.ensure_cover(index);
+    }
+}
+
+/// The title row under a card's art. The selected card gets the same full-width
+/// bar as the old list rows, with the `▌` cursor; the title keeps its own
+/// colours otherwise.
+fn card_title(app: &App, video: &Video, selected: bool) -> Line<'static> {
+    let mut room = usize::from(CARD_ART_COLS);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    if selected {
+        spans.push(Span::raw("▌ "));
+        room = room.saturating_sub(2);
+    }
+
+    let mut badges: Vec<(&'static str, Color)> = Vec::new();
+    if video.is_live() {
+        badges.push((" live", app.theme.error));
+    }
+    if app.store.is_liked(&video.id) {
+        badges.push((" ♥", app.theme.error));
+    }
+    if app.store.is_watch_later(&video.id) {
+        badges.push((" »", app.theme.warn));
+    }
+    if app.store.is_saved(&video.id) {
+        badges.push((" ·", app.theme.accent));
+    }
+    let badge_width: usize = badges.iter().map(|(text, _)| text.chars().count()).sum();
+
+    let title_style = if selected {
+        Style::default()
+    } else {
+        Style::default().fg(app.theme.accent2)
+    };
+    spans.push(Span::styled(
+        truncate(&video.title, room.saturating_sub(badge_width).max(4)),
+        title_style,
+    ));
+    for (text, color) in badges {
+        let style = if selected {
+            Style::default()
+        } else {
+            Style::default().fg(color)
+        };
+        spans.push(Span::styled(text, style));
+    }
+
+    let mut line = Line::from(spans);
+    if selected {
+        let used = line.width();
+        if used < usize::from(CARD_ART_COLS) {
+            line.spans
+                .push(Span::raw(" ".repeat(usize::from(CARD_ART_COLS) - used)));
+        }
+        line = line.style(
             Style::default()
                 .fg(app.theme.selection_fg)
                 .bg(app.theme.selection_bg)
                 .add_modifier(Modifier::BOLD),
         );
-    frame.render_stateful_widget(table, area, &mut app.table_state);
+    }
+    line
+}
+
+/// The small meta row: item number, then duration and views. Numbers continue
+/// across pages, so page 2 starts at 51 with a 50-item window.
+fn card_meta(app: &App, video: &Video, number: usize, show_views: bool) -> Line<'static> {
+    let mut spans = vec![
+        Span::styled(number.to_string(), Style::default().fg(Color::White)),
+        Span::styled(" · ", Style::default().fg(app.theme.muted)),
+    ];
+    spans.extend(duration_views_spans(
+        video,
+        show_views,
+        Style::default().fg(app.theme.accent),
+        Style::default().fg(Color::White),
+    ));
+    Line::from(spans)
+}
+
+/// Draw one cover into its cell box: every terminal cell is a 2×2 quadrant,
+/// so the picture needs no graphics protocol and works in any terminal.
+fn draw_cover(frame: &mut Frame, area: Rect, image: &image::RgbaImage) {
+    if area.width == 0 || area.height == 0 || image.width() == 0 || image.height() == 0 {
+        return;
+    }
+    let pixel =
+        |x: u32, y: u32| *image.get_pixel(x.min(image.width() - 1), y.min(image.height() - 1));
+    let mut lines = Vec::with_capacity(usize::from(area.height));
+    for row in 0..area.height {
+        let y = u32::from(row) * 2;
+        let mut spans = Vec::with_capacity(usize::from(area.width));
+        for column in 0..area.width {
+            let x = u32::from(column) * 2;
+            spans.push(quadrant_span(&[
+                pixel(x, y),
+                pixel(x + 1, y),
+                pixel(x, y + 1),
+                pixel(x + 1, y + 1),
+            ]));
+        }
+        lines.push(Line::from(spans));
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)), area);
+}
+
+/// One quadrant-block cell from its four pixels: pick the most common pixel as
+/// the background and draw the rest with the matching block glyph.
+fn quadrant_span(pixels: &[image::Rgba<u8>; 4]) -> Span<'static> {
+    let color = |pixel: &image::Rgba<u8>| Color::Rgb(pixel[0], pixel[1], pixel[2]);
+
+    let mut counts = [0usize; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            if pixels[j] == pixels[i] {
+                counts[i] += 1;
+            }
+        }
+    }
+    let background = (0..4).max_by_key(|&i| counts[i]).unwrap_or(0);
+    let minority: Vec<usize> = (0..4)
+        .filter(|&i| pixels[i] != pixels[background])
+        .collect();
+
+    if minority.is_empty() {
+        return Span::styled(" ", Style::default().bg(color(&pixels[background])));
+    }
+    if minority.len() == 3 {
+        // One background pixel among three: paint it as the foreground.
+        let only = (0..4)
+            .find(|&i| pixels[i] == pixels[background])
+            .unwrap_or(0);
+        let glyph = ["▘", "▝", "▖", "▗"][only];
+        return Span::styled(
+            glyph,
+            Style::default()
+                .fg(color(&pixels[only]))
+                .bg(color(&pixels[minority[0]])),
+        );
+    }
+    let glyph = match minority.len() {
+        1 => ["▘", "▝", "▖", "▗"][minority[0]],
+        2 => match (minority[0], minority[1]) {
+            (0, 1) => "▀",
+            (2, 3) => "▄",
+            (0, 2) => "▌",
+            (1, 3) => "▐",
+            (0, 3) => "▚",
+            _ => "▞",
+        },
+        _ => " ",
+    };
+    Span::styled(
+        glyph,
+        Style::default()
+            .fg(color(&pixels[minority[0]]))
+            .bg(color(&pixels[background])),
+    )
 }
 
 fn draw_empty(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
@@ -343,140 +449,6 @@ fn draw_empty(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
         Paragraph::new(Text::from(lines)).alignment(Alignment::Center),
         chunks[1],
     );
-}
-
-fn draw_details(frame: &mut Frame, area: Rect, app: &mut App, video: &Video) {
-    let inner = Block::default()
-        .padding(Padding::new(2, 0, 0, 0))
-        .inner(area);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-
-    let mut body = inner;
-    if video.thumbnail.is_some() {
-        let rows = thumbnail_rows(inner);
-        if rows > 0 {
-            let thumb_area = Rect::new(inner.x, inner.y, inner.width, rows);
-            if let ThumbnailState::Ready { id, protocol } = &mut app.thumbnail {
-                if id == &video.id {
-                    frame.render_stateful_widget(StatefulImage::new(), thumb_area, protocol);
-                }
-            }
-            body = Rect::new(
-                inner.x,
-                inner.y + rows + 1,
-                inner.width,
-                inner.height.saturating_sub(rows + 1),
-            );
-        }
-    }
-    if body.height == 0 {
-        return;
-    }
-
-    let mut lines = Vec::new();
-    if video.is_live() {
-        lines.push(Line::from(Span::styled(
-            "live",
-            Style::default()
-                .fg(app.theme.error)
-                .add_modifier(Modifier::BOLD),
-        )));
-    }
-    if app.store.is_liked(&video.id) {
-        lines.push(Line::from(Span::styled(
-            "liked",
-            Style::default()
-                .fg(app.theme.error)
-                .add_modifier(Modifier::BOLD),
-        )));
-    }
-    if app.store.is_watch_later(&video.id) {
-        lines.push(Line::from(Span::styled(
-            "watch later",
-            Style::default()
-                .fg(app.theme.warn)
-                .add_modifier(Modifier::BOLD),
-        )));
-    }
-    if app.store.is_saved(&video.id) {
-        lines.push(Line::from(Span::styled(
-            "saved",
-            Style::default()
-                .fg(app.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )));
-    }
-    if !lines.is_empty() {
-        lines.push(Line::from(""));
-    }
-
-    lines.push(Line::from(Span::styled(
-        video.title.clone(),
-        Style::default()
-            .fg(app.theme.accent2)
-            .add_modifier(Modifier::BOLD),
-    )));
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        video.channel.clone(),
-        Style::default().fg(Color::White),
-    )));
-    // Watch Later and Liked videos drop the view count from this line too.
-    let meta = if app.feed_hides_view_counts() {
-        let age = relative_time(video.timestamp);
-        let text = if age == "unknown" {
-            format_duration(video.duration)
-        } else {
-            format!("{} · {}", format_duration(video.duration), age)
-        };
-        vec![Span::styled(text, Style::default().fg(app.theme.accent2))]
-    } else {
-        duration_views_spans(
-            video,
-            true,
-            Style::default().fg(app.theme.accent2),
-            Style::default().fg(Color::White),
-        )
-    };
-    lines.push(Line::from(meta));
-    // The exact upload date when YouTube supplied one. A missing date is
-    // omitted rather than printed as "unknown".
-    let date = video
-        .upload_date
-        .clone()
-        .unwrap_or_else(|| format_date(video.timestamp));
-    if !date.is_empty() && date != "unknown" {
-        lines.push(Line::from(Span::styled(
-            date,
-            Style::default().fg(app.theme.muted),
-        )));
-    }
-
-    if let Some(description) = &video.description {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            truncate(description, 360),
-            Style::default().fg(app.theme.muted),
-        )));
-    }
-
-    frame.render_widget(
-        Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false }),
-        body,
-    );
-}
-
-/// Fixed number of rows reserved for a thumbnail — every thumbnail takes the
-/// same vertical space regardless of aspect ratio.
-fn thumbnail_rows(inner: Rect) -> u16 {
-    let max_rows = inner.height.saturating_sub(6);
-    if max_rows < 4 {
-        return 0;
-    }
-    let fixed_rows = 17u16;
-    fixed_rows.clamp(4, max_rows)
 }
 
 fn draw_status(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
@@ -1098,8 +1070,8 @@ mod tests {
     }
 
     #[test]
-    fn renders_details_with_thumbnail_without_panicking() {
-        let backend = TestBackend::new(140, 44);
+    fn cards_draw_cover_art_with_the_title() {
+        let backend = TestBackend::new(150, 40);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = app();
         app.view = View::Browse;
@@ -1128,22 +1100,79 @@ mod tests {
         };
         app.table_state.select(Some(0));
 
-        let picker = crate::thumb::halfblocks_picker();
-        let image = image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(
-            320,
-            180,
-            image::Rgba([20u8, 40, 60, 255]),
-        ));
-        let protocol = picker.new_resize_protocol(image);
-        app.set_picker(picker);
-        app.thumbnail = ThumbnailState::Ready {
-            id: "abc".into(),
-            protocol,
-        };
+        // Left half red, right half blue, so the card must produce glyphs and
+        // not just a solid run of spaces.
+        let mut image = image::RgbaImage::from_pixel(56, 16, image::Rgba([200, 30, 30, 255]));
+        for x in 28..56 {
+            for y in 0..16 {
+                image.put_pixel(x, y, image::Rgba([30, 30, 200, 255]));
+            }
+        }
+        app.covers.insert_ready("abc".into(), image);
 
         terminal
             .draw(|frame| draw(frame, &mut app, Instant::now()))
             .unwrap();
+
+        let all = screen_text(&terminal);
+        assert!(all.contains("A video with a thumbnail"), "{all}");
+
+        // Browse starts its content at the third row (search, rule, cards).
+        let buffer = terminal.backend().buffer();
+        let mut coloured = false;
+        for y in 2..2 + CARD_ART_ROWS {
+            for x in 0..CARD_ART_COLS {
+                if buffer[(x, y)].bg == Color::Rgb(200, 30, 30) {
+                    coloured = true;
+                }
+            }
+        }
+        assert!(coloured, "cover art cells were not painted: {all}");
+
+        // The selected card's title wears the selection bar across the whole
+        // art width, with the cursor mark in front.
+        let title_y = 2 + CARD_ART_ROWS;
+        let bar = app.theme.selection_bg;
+        for x in 0..CARD_ART_COLS {
+            assert_eq!(
+                buffer[(x, title_y)].bg,
+                bar,
+                "selection bar missing at column {x}: {all}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_partly_visible_bottom_row_is_clipped_not_panicking() {
+        // 150×39 leaves a card grid 35 rows tall: with 11-row cards the
+        // fourth row starts at y=35 and runs past the buffer, which used to
+        // panic in the Paragraph renderer.
+        let backend = TestBackend::new(150, 39);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = app();
+        app.view = View::Browse;
+        app.feed = Feed {
+            title: "Search · rust".into(),
+            source: "https://example.com".into(),
+            kind: FeedKind::Search,
+            subtitle: "SEARCH · 50 RESULTS".into(),
+            items: (0..50)
+                .map(|i| Video {
+                    id: format!("v{i}"),
+                    title: format!("Video {i}"),
+                    ..Video::default()
+                })
+                .collect(),
+            notice: None,
+            auth: false,
+            fetched_at: 0,
+        };
+        app.table_state.select(Some(0));
+
+        terminal
+            .draw(|frame| draw(frame, &mut app, Instant::now()))
+            .unwrap();
+        assert!(screen_text(&terminal).contains("Video 0"));
     }
 
     #[test]

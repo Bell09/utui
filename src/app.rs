@@ -1,4 +1,5 @@
 use crate::config::{Config, Paths};
+use crate::covers::{CoverCache, CoverRequest};
 use crate::store::{RememberedFeed, Store};
 use crate::sync::SyncAction;
 use crate::theme::Theme;
@@ -6,10 +7,8 @@ use crate::util::{copy_to_clipboard, now_unix};
 use crate::yt::{self, FeedData, FetchSpec, Video};
 use anyhow::{bail, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use image::DynamicImage;
 use ratatui::widgets::TableState;
-use ratatui_image::picker::Picker;
-use ratatui_image::protocol::StatefulProtocol;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -19,6 +18,14 @@ const TOAST_LIFETIME: Duration = Duration::from_secs(5);
 /// of pages; retaining the most recent handful is enough to step back without
 /// pinning every visited page's metadata in memory.
 const MAX_FEED_STACK: usize = 16;
+
+/// Feed cards keep their covers in a bounded cache: far more than one feed's
+/// page, so scrolling and paging reuse pictures, but never unbounded.
+const MAX_COVERS: usize = 180;
+
+/// At most this many cover requests wait for the downloader. Visible cards
+/// refill the queue as they scroll into view.
+const MAX_PENDING_COVERS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -304,9 +311,9 @@ pub enum Msg {
         ok: bool,
         message: String,
     },
-    Thumbnail {
+    Cover {
         id: String,
-        result: Result<DynamicImage, String>,
+        result: Result<image::RgbaImage, String>,
     },
     SyncDone {
         video_id: String,
@@ -316,38 +323,6 @@ pub enum Msg {
     },
     /// Signed-in account name for the header (fetched in the background).
     AccountName(Option<String>),
-}
-
-/// A thumbnail fetch request queued by the app and dispatched by the runtime.
-#[derive(Debug, Clone)]
-pub struct ThumbSpec {
-    pub id: String,
-    pub url: String,
-    pub path: PathBuf,
-}
-
-/// Lifecycle of the thumbnail shown in the details pane.
-pub enum ThumbnailState {
-    Idle,
-    Loading {
-        id: String,
-    },
-    Ready {
-        id: String,
-        protocol: StatefulProtocol,
-    },
-    Failed {
-        id: String,
-    },
-}
-
-impl ThumbnailState {
-    pub fn id(&self) -> Option<&str> {
-        match self {
-            Self::Idle => None,
-            Self::Loading { id } | Self::Ready { id, .. } | Self::Failed { id } => Some(id),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -459,13 +434,15 @@ pub struct App {
     pub last_search: Option<String>,
     /// Home-menu key of the feed currently loading, for last-feed memory.
     home_origin: Option<&'static str>,
-    pub picker: Option<Picker>,
-    pub thumbnail: ThumbnailState,
+    pub covers: CoverCache,
+    /// Cards per row in the feed grid, updated by the renderer each frame so
+    /// vertical movement can step a whole row.
+    pub grid_columns: usize,
     fetch_id: u64,
     download_id: u64,
     pending_fetch: Option<FetchSpec>,
     pending_effect: Option<Effect>,
-    pending_thumbnail: Option<ThumbSpec>,
+    pending_covers: VecDeque<CoverRequest>,
     started: Instant,
     /// Wallpaper-tool palette (pywal / wallust / matugen), reloaded live by
     /// `poll_theme` when the tool rewrites its colours.
@@ -516,13 +493,13 @@ impl App {
             quit: false,
             last_search: None,
             home_origin: None,
-            picker: None,
-            thumbnail: ThumbnailState::Idle,
+            covers: CoverCache::new(MAX_COVERS),
+            grid_columns: 1,
             fetch_id: 0,
             download_id: 0,
             pending_fetch: None,
             pending_effect: None,
-            pending_thumbnail: None,
+            pending_covers: VecDeque::new(),
             started: Instant::now(),
             theme,
             theme_src,
@@ -595,41 +572,41 @@ impl App {
         self.pending_effect.take()
     }
 
-    pub fn take_thumbnail(&mut self) -> Option<ThumbSpec> {
-        self.pending_thumbnail.take()
-    }
-
-    /// Install the terminal image picker detected at startup.
-    pub fn set_picker(&mut self, picker: Picker) {
-        self.picker = Some(picker);
-    }
-
-    /// Drop any rendered thumbnail so it is rebuilt on the next frame.
-    pub fn clear_thumbnail(&mut self) {
-        self.thumbnail = ThumbnailState::Idle;
-    }
-
-    /// Make sure the details pane is loading the thumbnail for the current
-    /// selection. Idempotent, so it is safe to call every frame.
-    pub fn sync_thumbnail(&mut self) {
-        let Some(video) = self.selected_video() else {
-            self.thumbnail = ThumbnailState::Idle;
+    /// Ask for a cover for the card at `index`, unless it is already queued,
+    /// loading, failed, or cached. Idempotent, so the UI can call it for every
+    /// visible card on each frame.
+    pub fn ensure_cover(&mut self, index: usize) {
+        let Some(video) = self.feed.items.get(index) else {
             return;
         };
         let id = video.id.clone();
-        if self.thumbnail.id() == Some(id.as_str()) {
+        if self.covers.is_known(&id) {
             return;
         }
         let Some(url) = video.thumbnail.clone() else {
-            self.thumbnail = ThumbnailState::Failed { id };
+            self.covers.mark_failed(id);
             return;
         };
-        self.thumbnail = ThumbnailState::Loading { id: id.clone() };
-        self.pending_thumbnail = Some(ThumbSpec {
+        if self.pending_covers.len() >= MAX_PENDING_COVERS {
+            return;
+        }
+        self.covers.mark_loading(id.clone());
+        self.pending_covers.push_back(CoverRequest {
             id: id.clone(),
             url,
             path: self.paths.thumbnail_file(&id),
         });
+    }
+
+    /// Hand the next cover fetch to the runtime.
+    pub fn take_cover_request(&mut self) -> Option<CoverRequest> {
+        self.pending_covers.pop_front()
+    }
+
+    /// Whether cover fetches are still queued, so the event loop can poll
+    /// briskly until the visible cards are filled in.
+    pub fn has_cover_work(&self) -> bool {
+        !self.pending_covers.is_empty()
     }
 
     pub fn spinner_frame(&self, now: Instant) -> &'static str {
@@ -1208,12 +1185,10 @@ impl App {
         match key.code {
             // Row movement: arrows, j/k/h, g/G and PageUp/PageDown.
             // n/p page through the feed (handled above).
-            KeyCode::Up | KeyCode::Left | KeyCode::Char('k' | 'h' | 'p') => {
-                self.move_selection(-1);
-            }
-            KeyCode::Down | KeyCode::Right | KeyCode::Char('j' | 'n') | KeyCode::Tab => {
-                self.move_selection(1);
-            }
+            KeyCode::Up | KeyCode::Char('k') => self.move_selection_grid(0, -1),
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => self.move_selection_grid(0, 1),
+            KeyCode::Left | KeyCode::Char('h') => self.move_selection_grid(-1, 0),
+            KeyCode::Right => self.move_selection_grid(1, 0),
             KeyCode::PageUp => self.move_selection(-10),
             KeyCode::PageDown => self.move_selection(10),
             KeyCode::Home | KeyCode::Char('g') => self.select_first(),
@@ -1588,6 +1563,30 @@ impl App {
         self.table_state.select(Some(next));
     }
 
+    /// Move the selection one card sideways (`dx`) or one grid row (`dy`).
+    /// The row width comes from the last drawn frame. With a single column
+    /// this is plain list movement, wrapping at both ends as before.
+    fn move_selection_grid(&mut self, dx: isize, dy: isize) {
+        let len = self.feed.items.len();
+        if len == 0 {
+            self.table_state.select(None);
+            return;
+        }
+        let columns = self.grid_columns.max(1);
+        if columns == 1 || dy == 0 {
+            self.move_selection(dx + dy);
+            return;
+        }
+        let current = self.table_state.selected().unwrap_or(0).min(len - 1);
+        let row = current / columns;
+        let column = current % columns;
+        // Vertical movement clamps at the ends: wrapping to the opposite
+        // edge of a grid is disorienting, unlike stepping through a list.
+        let target_row = (row as isize + dy).max(0) as usize;
+        let next = (target_row * columns + column).min(len - 1);
+        self.table_state.select(Some(next));
+    }
+
     fn select_first(&mut self) {
         if !self.feed.items.is_empty() {
             self.table_state.select(Some(0));
@@ -1811,30 +1810,10 @@ impl App {
             }
             Msg::DownloadProgress { id, percent } => self.update_download_percent(id, percent),
             Msg::DownloadDone { id, ok, message } => self.finish_download(id, ok, message),
-            Msg::Thumbnail { id, result } => {
-                let waiting = matches!(
-                    &self.thumbnail,
-                    ThumbnailState::Loading { id: current } if current == &id
-                );
-                if !waiting {
-                    return;
-                }
-                match result {
-                    Ok(image) => {
-                        match self
-                            .picker
-                            .as_ref()
-                            .map(|picker| picker.new_resize_protocol(image))
-                        {
-                            Some(protocol) => {
-                                self.thumbnail = ThumbnailState::Ready { id, protocol }
-                            }
-                            None => self.thumbnail = ThumbnailState::Failed { id },
-                        }
-                    }
-                    Err(_) => self.thumbnail = ThumbnailState::Failed { id },
-                }
-            }
+            Msg::Cover { id, result } => match result {
+                Ok(image) => self.covers.insert_ready(id, image),
+                Err(_) => self.covers.mark_failed(id),
+            },
             Msg::SyncDone {
                 video_id,
                 action,
@@ -2549,5 +2528,30 @@ mod tests {
         app.feed.items.clear();
         app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.table_state.selected(), None);
+    }
+
+    #[test]
+    fn grid_movement_steps_rows_and_stops_at_the_bottom() {
+        let mut app = app();
+        app.feed = search_feed(); // three videos
+        app.grid_columns = 2; // v0 v1 / v2
+        app.table_state.select(Some(0));
+
+        // Down a row keeps the column: v0 -> v2.
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.table_state.selected(), Some(2));
+
+        // Down again is the end of the grid, so it stays put instead of
+        // wrapping to the top.
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.table_state.selected(), Some(2));
+
+        // Up returns to v0, and Left/Right step a single card.
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.table_state.selected(), Some(0));
+        app.handle_key(key(KeyCode::Right));
+        assert_eq!(app.table_state.selected(), Some(1));
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!(app.table_state.selected(), Some(0));
     }
 }

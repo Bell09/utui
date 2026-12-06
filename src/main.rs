@@ -1,5 +1,6 @@
 mod app;
 mod config;
+mod covers;
 mod setup;
 mod store;
 mod sync;
@@ -23,6 +24,11 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+
+/// Visible card covers download and decode a few at a time. More would spike
+/// memory while a whole page of JPEGs is being decoded; fewer would leave the
+/// grid visibly filling in.
+const COVER_FETCH_CONCURRENCY: usize = 3;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -200,7 +206,6 @@ async fn run_json(cli: &Cli, config: &Config, paths: &config::Paths) -> Result<(
 async fn run_tui(app: &mut App) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let mut terminal = ratatui::init();
-    app.set_picker(thumb::picker());
     // Fetch the signed-in account name in the background for the header.
     if let Some(browser) = app.config.cookies_browser.clone() {
         let tx = tx.clone();
@@ -210,13 +215,13 @@ async fn run_tui(app: &mut App) -> Result<()> {
         });
     }
     let mut active_fetch: Option<JoinHandle<()>> = None;
-    let mut active_thumb: Option<JoinHandle<()>> = None;
+    let mut active_covers: Vec<JoinHandle<()>> = Vec::new();
     let mut active_sync: Option<JoinHandle<()>> = None;
 
     // The loop redraws only when something happened (input, a message, a
     // state change) or when animated chrome needs a tick. Previously it
-    // repainted unconditionally ~28 times a second, recomputing the
-    // half-block thumbnail pane for a screen that had not changed.
+    // repainted unconditionally ~28 times a second, recomputing the whole
+    // feed view for a screen that had not changed.
     let mut dirty = true;
     let mut last_draw = Instant::now();
 
@@ -231,7 +236,10 @@ async fn run_tui(app: &mut App) -> Result<()> {
                     .toast
                     .as_ref()
                     .is_some_and(|t| t.is_visible(Instant::now()));
-            let poll = if animating {
+            // Cover fetches should start as soon as a card scrolls in, so poll
+            // briskly while any are queued or in flight.
+            let cover_work = app.has_cover_work() || !active_covers.is_empty();
+            let poll = if animating || cover_work {
                 Duration::from_millis(35)
             } else {
                 Duration::from_millis(250)
@@ -274,7 +282,6 @@ async fn run_tui(app: &mut App) -> Result<()> {
                         let outcome = play_media(&app.config, &videos, audio);
                         terminal = ratatui::init();
                         terminal.clear()?;
-                        app.clear_thumbnail();
                         match outcome {
                             Ok(()) => {
                                 let message = if videos.len() == 1 {
@@ -346,18 +353,20 @@ async fn run_tui(app: &mut App) -> Result<()> {
             if app.poll_theme() {
                 dirty = true;
             }
-            app.sync_thumbnail();
-            if let Some(spec) = app.take_thumbnail() {
-                if let Some(handle) = active_thumb.take() {
-                    handle.abort();
-                }
+            // Fill the feed's cards a few at a time. Old handles are dropped
+            // as they finish, so a scroll never accumulates tasks.
+            active_covers.retain(|handle| !handle.is_finished());
+            while active_covers.len() < COVER_FETCH_CONCURRENCY {
+                let Some(request) = app.take_cover_request() else {
+                    break;
+                };
                 let tx = tx.clone();
-                active_thumb = Some(tokio::spawn(async move {
-                    let result = thumb::load(&spec.url, &spec.path)
+                active_covers.push(tokio::spawn(async move {
+                    let result = thumb::load_card(&request.url, &request.path)
                         .await
                         .map_err(|error| error.to_string());
-                    let _ = tx.send(Msg::Thumbnail {
-                        id: spec.id,
+                    let _ = tx.send(Msg::Cover {
+                        id: request.id,
                         result,
                     });
                 }));
