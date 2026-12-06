@@ -62,16 +62,17 @@ paru -S utui   # or yay -S utui
 
 ---
 
-## Arch Linux
+### Arch Linux & derivatives
+
 Supported distributions:
 
-Arch Linux
-Garuda Linux
-CachyOS
-EndeavourOS
-Manjaro
-Artix Linux
-BlackArch Linux
+- **Arch Linux**
+- **Garuda Linux**
+- **CachyOS**
+- **EndeavourOS**
+- **Manjaro**
+- **Artix Linux**
+- **BlackArch Linux**
 
 
 ## Usage
