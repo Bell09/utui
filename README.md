@@ -49,7 +49,7 @@ Rust 1.86+ to build.
 Install directly with curl (Git is not required):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Bell09/utui/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Bell09/utui/master/install.sh | sh
 ```
 
 The installer downloads the source archive from GitHub and compiles Utui locally
@@ -59,16 +59,16 @@ Optional install locations:
 
 ```bash
 # Install to ~/.local/bin (default)
-curl -fsSL https://raw.githubusercontent.com/Bell09/utui/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Bell09/utui/master/install.sh | sh
 
 # Install to /usr/local/bin
-curl -fsSL https://raw.githubusercontent.com/Bell09/utui/main/install.sh | sh -s -- --system
+curl -fsSL https://raw.githubusercontent.com/Bell09/utui/master/install.sh | sh -s -- --system
 
 # Install to ~/bin
-curl -fsSL https://raw.githubusercontent.com/Bell09/utui/main/install.sh | sh -s -- --prefix "$HOME"
+curl -fsSL https://raw.githubusercontent.com/Bell09/utui/master/install.sh | sh -s -- --prefix "$HOME"
 
 # Uninstall the binary
-curl -fsSL https://raw.githubusercontent.com/Bell09/utui/main/install.sh | sh -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/Bell09/utui/master/install.sh | sh -s -- --uninstall
 ```
 
 **Arch Linux (AUR) not available right now**
