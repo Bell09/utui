@@ -53,6 +53,8 @@ cargo build --release
 install -Dm755 target/release/utui ~/.local/bin/utui
 ```
 
+
+
 **Arch Linux (AUR)**
 
 ```bash
