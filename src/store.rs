@@ -43,6 +43,9 @@ pub struct Store {
     /// Newest first.
     pub search_history: Vec<String>,
     pub last_feed: Option<RememberedFeed>,
+    /// Unix seconds of the last GitHub release check (successful or not), so a
+    /// restart does not re-check more than once a day.
+    pub last_update_check: Option<i64>,
 }
 
 impl Store {

@@ -216,11 +216,13 @@ fn feed_banner(frame: &mut Frame, area: Rect, app: &App) -> Rect {
 /// underneath, and a number/duration/views meta row. The viewport follows the
 /// selection, so `j`/`k` scroll the grid one card at a time.
 fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
+    // The page/queue banner stays visible while its items load, so a paging
+    // fetch does not look like a plain empty screen.
+    let area = feed_banner(frame, area, app);
     if app.feed.items.is_empty() {
         draw_empty(frame, area, app, now);
         return;
     }
-    let area = feed_banner(frame, area, app);
     // A blank row above the grid keeps the first row of art off the banner.
     let area = Rect {
         y: area.y.saturating_add(GRID_PAD_TOP),
@@ -536,19 +538,21 @@ fn draw_empty(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
     } else {
         "no results · press / to search".to_string()
     };
-    let lines = vec![Line::from(Span::styled(
-        truncate(&message, area.width.saturating_sub(4) as usize),
-        Style::default().fg(app.theme.muted),
-    ))];
-    let chunks = Layout::vertical([
-        Constraint::Fill(1),
-        Constraint::Length(1),
-        Constraint::Fill(1),
-    ])
-    .split(area);
+    // Long yt-dlp errors are wrapped instead of clipped: an error the user
+    // cannot read is no better than no error at all. The estimated line count
+    // keeps short states (loading, "no results") on the middle row.
+    let width = area.width.saturating_sub(4).clamp(1, 100);
+    let estimated = message.chars().count().div_ceil(usize::from(width)) as u16;
+    let height = estimated.clamp(1, area.height.clamp(1, 8));
+    let rect = centered(area, width, height);
     frame.render_widget(
-        Paragraph::new(Text::from(lines)).alignment(Alignment::Center),
-        chunks[1],
+        Paragraph::new(Line::from(Span::styled(
+            message,
+            Style::default().fg(app.theme.muted),
+        )))
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: true }),
+        rect,
     );
 }
 
@@ -556,31 +560,29 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
     // Message on the left, keybind guide pinned to the right of the same row.
     let full: Vec<(&str, &str)> = vec![
         ("enter", "play"),
-        ("W", "watch later"),
         ("d", "download"),
         ("c", "channel"),
-        ("r", "refresh"),
+        ("R", "refresh"),
         ("n", "next page"),
         ("p", "prev page"),
         ("esc", "back"),
-        ("S", "save"),
-        ("L", "like"),
-        ("f", "feeds"),
         ("/", "search"),
+        ("?", "help"),
         ("q", "quit"),
     ];
     let compact: Vec<(&str, &str)> = vec![
         ("enter", "play"),
         ("n", "next"),
         ("p", "prev"),
+        ("d", "download"),
         ("/", "search"),
         ("q", "quit"),
     ];
     // Leave room for the status message before picking the guide.
     let available = usize::from(area.width).saturating_sub(24);
-    let full_width = guide_line(&full, " · ", &app.theme).1;
+    let (full_guide, full_width) = guide_line(&full, " · ", &app.theme);
     let (guide, guide_w) = if full_width <= available {
-        guide_line(&full, " · ", &app.theme)
+        (full_guide, full_width)
     } else {
         guide_line(&compact, " · ", &app.theme)
     };
@@ -662,7 +664,53 @@ fn draw_overlay(frame: &mut Frame, area: Rect, app: &App, overlay: &Overlay) {
         Overlay::Search(_) => {}
         Overlay::Quality { index } => draw_quality(frame, area, app, *index),
         Overlay::Help => draw_help(frame, area, app),
+        Overlay::Update(update) => draw_update(frame, area, app, update),
     }
+}
+
+/// The daily-release popup: current and latest version, with a link to the
+/// release page. Deliberately tiny and styled like the quality picker.
+fn draw_update(frame: &mut Frame, area: Rect, app: &App, update: &crate::update::Update) {
+    if area.width < 20 || area.height < 4 {
+        return;
+    }
+    let width = area.width.saturating_sub(8).clamp(30, 58).min(area.width);
+    let rect = centered(area, width, 3);
+    frame.render_widget(Clear, rect);
+
+    let sections = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .split(rect);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "update available",
+            Style::default().fg(app.theme.muted),
+        ))),
+        sections[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(update.current.clone(), Style::default().fg(app.theme.muted)),
+            Span::styled("  →  ", Style::default().fg(app.theme.muted)),
+            Span::styled(
+                update.latest.clone(),
+                Style::default()
+                    .fg(app.theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])),
+        sections[1],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "U open release · esc dismiss",
+            Style::default().fg(app.theme.muted),
+        ))),
+        sections[2],
+    );
 }
 
 /// The `d` quality picker: a centered panel listing the offered qualities;
@@ -832,6 +880,16 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
         hint_line(&[("/", "search"), ("q", "quit")], &app.theme),
         Line::from(Span::styled(
             "search accepts queries, colon filters, and plain URLs",
+            Style::default().fg(app.theme.muted),
+        )),
+        Line::from(""),
+        section("updates", &app.theme),
+        Line::from(Span::styled(
+            "U opens the release page from the update notice",
+            Style::default().fg(app.theme.muted),
+        )),
+        Line::from(Span::styled(
+            "GitHub is checked once a day when update_check = true",
             Style::default().fg(app.theme.muted),
         )),
         Line::from(""),
@@ -1081,6 +1139,28 @@ mod tests {
             start as i32, expected,
             "picker not centered: starts at {start}, expected {expected}"
         );
+    }
+
+    #[test]
+    fn update_notice_shows_current_and_latest_versions() {
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = app();
+        app.view = View::Browse;
+        app.overlay = Some(Overlay::Update(crate::update::Update {
+            current: "0.1.0".into(),
+            latest: "0.2.0".into(),
+            url: "https://github.com/Bell09/utui/releases".into(),
+        }));
+
+        terminal
+            .draw(|frame| draw(frame, &mut app, Instant::now()))
+            .unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("update available"));
+        assert!(text.contains("0.1.0"), "current version is shown");
+        assert!(text.contains("0.2.0"), "latest version is shown");
+        assert!(text.contains("U open release"));
     }
 
     #[test]

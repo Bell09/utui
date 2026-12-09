@@ -26,6 +26,7 @@ Pull requests are not accepted. Issues for bugs are welcome.
 | **Downloads** | Quality picker or MP3, non-blocking |
 | **Queue** | Build a playlist on the fly (`X` / `Z` / `z`) |
 | **Library** | Saved videos + history |
+| **Update notice** | Daily GitHub release check with a one-key link (no auto-update) |
 | **Theming** | Live pywal / wallust / matugen (background stays transparent) |
 | **Scriptable** | `--json` mode |
 
@@ -190,6 +191,13 @@ Uppercase `W` / `L` / `S` always toggle the highlighted video.
 | `d` | Remove |
 | `Enter` | Play from here |
 
+### Update notice
+
+| Key | Action |
+|-----|--------|
+| `U` | Open the release page |
+| `Esc` | Dismiss |
+
 ---
 
 ## Configuration
@@ -200,6 +208,7 @@ Created on first run at `~/.config/utui/config.toml`:
 player = "mpv"
 results = 50
 download_dir = "~/Videos/utui"
+update_check = true
 
 # cookies_browser = "firefox"   # for personalized feeds
 # account_sync = true           # real likes / Watch Later
@@ -209,6 +218,16 @@ State: `~/.local/share/utui/state.json`
 Cache: `~/.cache/utui/`
 
 Run `utui setup` for interactive cookie configuration.
+
+---
+
+## Updates
+
+Utui asks GitHub Releases for the latest version at most once a day
+(`update_check = true`). When a newer release exists, a small popup shows the
+running and latest version: `U` opens the release page, `Esc` dismisses it.
+Network errors are silent and the check never blocks the UI. Utui never
+downloads or replaces its own binary; `install.sh` does that when you choose.
 
 ---
 

@@ -3,6 +3,7 @@ use crate::covers::{Cover, CoverCache, CoverRequest, KittyCover};
 use crate::store::{RememberedFeed, Store};
 use crate::sync::SyncAction;
 use crate::theme::Theme;
+use crate::update::{self, Update};
 use crate::util::{copy_to_clipboard, now_unix};
 use crate::yt::{self, FeedData, FetchSpec, Video};
 use anyhow::{bail, Result};
@@ -96,6 +97,17 @@ pub enum ToastKind {
     Error,
 }
 
+impl ToastKind {
+    /// Errors stay up longer: they usually name something the user has to
+    /// read and act on, while confirmations can fade quickly.
+    fn lifetime(self) -> Duration {
+        match self {
+            Self::Error => TOAST_LIFETIME * 2,
+            Self::Info | Self::Success => TOAST_LIFETIME,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Toast {
     pub text: String,
@@ -105,7 +117,7 @@ pub struct Toast {
 
 impl Toast {
     pub fn is_visible(&self, now: Instant) -> bool {
-        now.duration_since(self.created) < TOAST_LIFETIME
+        now.duration_since(self.created) < self.kind.lifetime()
     }
 }
 
@@ -258,8 +270,12 @@ impl TextInput {
 #[derive(Debug)]
 pub enum Overlay {
     Search(TextInput),
-    Quality { index: usize },
+    Quality {
+        index: usize,
+    },
     Help,
+    /// A newer GitHub release exists. `U` opens its page; Esc dismisses.
+    Update(Update),
 }
 
 /// The `d` quality picker. Each entry is (label, yt-dlp `height<=` cap);
@@ -326,6 +342,9 @@ pub enum Msg {
     },
     /// Signed-in account name for the header (fetched in the background).
     AccountName(Option<String>),
+    /// Result of the daily GitHub release check; `None` on any failure or
+    /// when the running build is already current.
+    UpdateCheck(Option<Update>),
 }
 
 #[derive(Debug, Clone)]
@@ -464,6 +483,12 @@ pub struct App {
     theme_poll_at: Instant,
     /// Signed-in account name, fetched in the background for the header.
     pub account_name: Option<String>,
+    /// A release notice waiting to be shown. It waits for any open overlay
+    /// (a search prompt, the help panel) to close instead of stealing it.
+    available_update: Option<Update>,
+    /// When the theme watcher last looked beyond the file it follows for a
+    /// *different*, newer palette file.
+    theme_scan_at: Instant,
     /// 1-based page window into the current feed (yt-x style paging: each
     /// page re-queries the same list with a shifted --playlist-start window).
     pub feed_page: usize,
@@ -517,6 +542,8 @@ impl App {
             theme_mtime,
             theme_poll_at: Instant::now(),
             account_name: None,
+            available_update: None,
+            theme_scan_at: Instant::now(),
             feed_page: 1,
             feed_last_page: false,
         };
@@ -1130,6 +1157,7 @@ impl App {
 
         if self.overlay.is_some() {
             self.handle_overlay_key(key);
+            self.show_pending_update();
             return;
         }
 
@@ -1220,7 +1248,7 @@ impl App {
                 let is_last = self
                     .table_state
                     .selected()
-                    .is_some_and(|i| i == self.feed.items.len() - 1);
+                    .is_some_and(|i| i == self.feed.items.len().saturating_sub(1));
                 if is_last && !self.feed_last_page {
                     self.page_feed(true);
                 } else if !self.feed.items.is_empty() {
@@ -1329,6 +1357,15 @@ impl App {
             Overlay::Help => match key.code {
                 KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {}
                 _ => self.overlay = Some(Overlay::Help),
+            },
+            Overlay::Update(update) => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {}
+                // The popup only ever *points* at the release page; it never
+                // downloads or replaces the binary.
+                KeyCode::Char('U') | KeyCode::Enter => {
+                    self.pending_effect = Some(Effect::OpenUrl(update.url));
+                }
+                _ => self.overlay = Some(Overlay::Update(update)),
             },
         }
     }
@@ -1872,6 +1909,12 @@ impl App {
                 }
             }
             Msg::AccountName(name) => self.account_name = name,
+            Msg::UpdateCheck(update) => {
+                // Record the attempt whether or not a release was found, so
+                // the next check waits a full day. Errors stay silent.
+                self.note_update_check(now_unix());
+                self.offer_update(update);
+            }
         }
     }
 
@@ -1884,10 +1927,30 @@ impl App {
     /// instead of repainting every frame.
     pub fn poll_theme(&mut self) -> bool {
         const POLL_INTERVAL: Duration = Duration::from_secs(1);
+        /// Looking for a *different* palette file means stat-ing every
+        /// candidate; the followed file alone is one stat. Scan the rest
+        /// occasionally, not on every tick.
+        const SCAN_INTERVAL: Duration = Duration::from_secs(10);
         if self.theme_poll_at.elapsed() < POLL_INTERVAL {
             return false;
         }
         self.theme_poll_at = Instant::now();
+
+        // Fast path: the palette we follow still exists with the same mtime.
+        // Wallpaper tools normally rewrite that same file, so one stat is
+        // enough to know nothing changed; a full scan is only needed now and
+        // then (or immediately if the file disappears).
+        if let Some(src) = &self.theme_src {
+            if let Ok(meta) = std::fs::metadata(src) {
+                let mtime = meta.modified().ok();
+                if self.theme_mtime == mtime && self.theme_scan_at.elapsed() < SCAN_INTERVAL {
+                    return false;
+                }
+            }
+        } else if self.theme_scan_at.elapsed() < SCAN_INTERVAL {
+            return false;
+        }
+        self.theme_scan_at = Instant::now();
 
         // No theming tool at all: fall back to the terminal's own colours.
         let Some(latest) = Theme::latest_file() else {
@@ -2037,6 +2100,18 @@ impl App {
         self.set_toast(message, ToastKind::Info);
     }
 
+    /// First launch: explain where the keys and the cookie setup are. Shown
+    /// on the empty feed itself so it is not squeezed into the short status
+    /// line, or as a toast when a remembered feed is already on screen.
+    pub fn welcome_hint(&mut self) {
+        let message = "Welcome to Utui — press ? for keys · run `utui setup` for YouTube sign-in";
+        if self.feed.items.is_empty() && self.overlay.is_none() {
+            self.feed.notice = Some(message.to_string());
+        } else {
+            self.toast_info(message);
+        }
+    }
+
     pub fn toast_success(&mut self, message: impl Into<String>) {
         self.set_toast(message, ToastKind::Success);
     }
@@ -2055,6 +2130,41 @@ impl App {
 
     pub fn open_search_overlay(&mut self) {
         self.overlay = Some(Overlay::Search(TextInput::default()));
+    }
+
+    /// Whether the daily GitHub release check should run now: enabled in the
+    /// config and not checked within the last 24 hours.
+    pub fn update_check_due(&self, now: i64) -> bool {
+        self.config.update_check
+            && self
+                .store
+                .last_update_check
+                .is_none_or(|last| now.saturating_sub(last) >= update::CHECK_INTERVAL_SECS)
+    }
+
+    /// Record the attempt (successful or not) so a machine that is offline
+    /// checks once a day instead of on every launch.
+    pub fn note_update_check(&mut self, now: i64) {
+        self.store.last_update_check = Some(now);
+        let _ = self.persist();
+    }
+
+    /// Offer a newer release, unless the user is in the middle of an overlay;
+    /// in that case it waits and appears when that overlay closes.
+    pub fn offer_update(&mut self, update: Option<Update>) {
+        if let Some(update) = update {
+            self.available_update = Some(update);
+            self.show_pending_update();
+        }
+    }
+
+    fn show_pending_update(&mut self) {
+        if self.overlay.is_some() {
+            return;
+        }
+        if let Some(update) = self.available_update.take() {
+            self.overlay = Some(Overlay::Update(update));
+        }
     }
 
     pub fn copy_url(&mut self, url: &str) {
@@ -2589,5 +2699,72 @@ mod tests {
         assert_eq!(app.table_state.selected(), Some(1));
         app.handle_key(key(KeyCode::Left));
         assert_eq!(app.table_state.selected(), Some(0));
+    }
+
+    fn update() -> Update {
+        Update {
+            current: "0.1.0".into(),
+            latest: "0.2.0".into(),
+            url: "https://github.com/Bell09/utui/releases/tag/v0.2.0".into(),
+        }
+    }
+
+    #[test]
+    fn update_checks_wait_a_day_unless_disabled() {
+        let mut app = app();
+        let start = 1_000;
+        assert!(app.update_check_due(start), "never checked yet");
+
+        app.note_update_check(start);
+        assert!(!app.update_check_due(start + 60 * 60), "not another check");
+        assert!(app.update_check_due(start + crate::update::CHECK_INTERVAL_SECS));
+
+        app.config.update_check = false;
+        assert!(
+            !app.update_check_due(start + crate::update::CHECK_INTERVAL_SECS * 2),
+            "the config toggle disables the check"
+        );
+    }
+
+    #[test]
+    fn a_failed_check_is_recorded_but_shows_nothing() {
+        let mut app = app();
+        app.handle_msg(Msg::UpdateCheck(None));
+        assert!(app.store.last_update_check.is_some());
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn update_notice_waits_for_search_and_u_opens_the_release() {
+        let mut app = app();
+        app.overlay = Some(Overlay::Search(TextInput::default()));
+        app.offer_update(Some(update()));
+        assert!(
+            matches!(app.overlay, Some(Overlay::Search(_))),
+            "an open search prompt is not stolen"
+        );
+
+        app.handle_key(key(KeyCode::Esc));
+        assert!(matches!(app.overlay, Some(Overlay::Update(_))));
+
+        app.handle_key(key(KeyCode::Char('U')));
+        assert!(app.overlay.is_none(), "opening closes the notice");
+        match app.take_effect() {
+            Some(Effect::OpenUrl(url)) => {
+                assert_eq!(url, "https://github.com/Bell09/utui/releases/tag/v0.2.0")
+            }
+            other => panic!("expected an open-url effect, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn esc_dismisses_the_update_notice_without_a_side_effect() {
+        let mut app = app();
+        app.offer_update(Some(update()));
+        assert!(matches!(app.overlay, Some(Overlay::Update(_))));
+
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.overlay.is_none());
+        assert!(app.take_effect().is_none());
     }
 }

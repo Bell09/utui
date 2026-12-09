@@ -64,7 +64,13 @@ pub async fn load_card(
     kitty: bool,
 ) -> Result<CardImage> {
     if kitty {
-        return load_hd(url, kitty_path).await.map(CardImage::Kitty);
+        // A blank card is worse than a block-art one: when the high-resolution
+        // PNG cannot be built (a tiny still, a failed variant) fall back to
+        // the same quadrant canvas other terminals use.
+        return match load_hd(url, kitty_path).await {
+            Ok(png) => Ok(CardImage::Kitty(png)),
+            Err(_) => load_blocks(url, cache_path).await.map(CardImage::Blocks),
+        };
     }
     load_blocks(url, cache_path).await.map(CardImage::Blocks)
 }

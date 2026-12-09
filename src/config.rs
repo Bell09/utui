@@ -105,6 +105,9 @@ pub struct Config {
     pub cookies_browser: Option<String>,
     /// Sync likes and Watch Later to the real YouTube account (needs cookies_browser).
     pub account_sync: bool,
+    /// Ask GitHub once a day whether a newer release exists. The check never
+    /// downloads or replaces anything; it only offers a link.
+    pub update_check: bool,
 }
 
 impl Default for Config {
@@ -129,6 +132,7 @@ impl Default for Config {
             download_dir,
             cookies_browser: None,
             account_sync: true,
+            update_check: true,
         }
     }
 }
@@ -155,7 +159,9 @@ impl Config {
         let body = toml::to_string_pretty(self).context("could not serialize config")?;
         let text = format!(
             "# Utui configuration\n\
-             # See README.md for details. Restart for changes to apply.\n\n{body}"
+             # Edit and restart Utui to apply. Run `utui setup` to configure YouTube sign-in.\n\
+             # See README.md for details.\n\n{}",
+            annotate(&body)
         );
         fs::write(paths.config_file(), text)
             .with_context(|| format!("could not write {}", paths.config_file().display()))
@@ -184,6 +190,57 @@ impl Config {
     }
 }
 
+/// Add a short explanation above each generated key so the first config file
+/// is self-explanatory. Optional keys that are absent from the TOML (the
+/// cookies browser) get a commented example instead.
+fn annotate(body: &str) -> String {
+    const COMMENTS: &[(&str, &str)] = &[
+        (
+            "player =",
+            "# Player executable used for both video and audio playback.",
+        ),
+        (
+            "video_args =",
+            "# Extra arguments passed to the player for video (before the URL).",
+        ),
+        (
+            "audio_args =",
+            "# Extra arguments passed to the player for audio-only playback.",
+        ),
+        ("results =", "# Entries to request from yt-dlp (1-500)."),
+        (
+            "download_dir =",
+            "# Root for downloads: `video/` and `audio/` subdirectories.",
+        ),
+        (
+            "cookies_browser =",
+            "# Browser yt-dlp reads YouTube cookies from (run `utui setup`).",
+        ),
+        (
+            "account_sync =",
+            "# Write likes / Watch Later to the real account (needs cookies_browser).",
+        ),
+        (
+            "update_check =",
+            "# Check GitHub for a newer release once a day (never auto-downloads).",
+        ),
+    ];
+    let mut out = String::with_capacity(body.len() + 640);
+    for line in body.lines() {
+        if let Some((_, comment)) = COMMENTS.iter().find(|(key, _)| line.starts_with(key)) {
+            out.push_str(comment);
+            out.push('\n');
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !body.contains("cookies_browser =") {
+        out.push_str("# Optional: uncomment to read cookies from this browser.\n");
+        out.push_str("# cookies_browser = \"firefox\"\n");
+    }
+    out
+}
+
 /// Make sure a directory used for an external command exists.
 pub fn ensure_dir(path: &Path) -> Result<()> {
     fs::create_dir_all(path)
@@ -206,6 +263,31 @@ mod tests {
         assert_eq!(config.player, "mpv");
         assert_eq!(config.results, 500);
         assert!(config.cookies_browser.is_none());
+    }
+
+    #[test]
+    fn saved_config_explains_every_field_and_reloads() {
+        let root = std::env::temp_dir().join(format!("utui-config-test-{}", std::process::id()));
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        let config = Config::default();
+        config.save(&paths).unwrap();
+        let text = std::fs::read_to_string(paths.config_file()).unwrap();
+        assert!(text.contains("# Player executable"));
+        assert!(text.contains("update_check = true"));
+        assert!(text.contains("# Check GitHub for a newer release once a day"));
+        assert!(
+            text.contains("# cookies_browser = \"firefox\""),
+            "an unset optional value still shows how to set it"
+        );
+
+        let reloaded = Config::load(&paths).unwrap();
+        assert_eq!(reloaded.update_check, config.update_check);
+        assert_eq!(reloaded.results, config.results);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

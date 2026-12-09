@@ -8,6 +8,7 @@ mod sync;
 mod theme;
 mod thumb;
 mod ui;
+mod update;
 mod util;
 mod yt;
 
@@ -154,6 +155,8 @@ enum Commands {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let paths = config::Paths::discover()?;
+    // Detect a brand-new install before `Config::load` writes the file.
+    let first_run = !paths.config_file().exists();
     let mut config = Config::load(&paths)?;
 
     if let Some(browser) = cli.cookies_from_browser.as_deref() {
@@ -203,6 +206,9 @@ async fn main() -> Result<()> {
 
     let store = Store::load(&paths.state_file())?;
     let mut app = App::new(paths, config, store);
+    if first_run {
+        app.welcome_hint();
+    }
 
     if let Some(query) = cli.search.as_deref() {
         if let Err(error) = app.start_search(query) {
@@ -277,6 +283,9 @@ async fn run_tui(app: &mut App) -> Result<()> {
     let mut active_fetch: Option<JoinHandle<()>> = None;
     let mut active_covers: Vec<JoinHandle<()>> = Vec::new();
     let mut active_sync: Option<JoinHandle<()>> = None;
+    // The release check runs at most once a day, including during a long
+    // session; the handle keeps a second request from starting meanwhile.
+    let mut active_update: Option<JoinHandle<()>> = None;
 
     // The loop redraws only when something happened (input, a message, a
     // state change) or when animated chrome needs a tick. Previously it
@@ -422,6 +431,18 @@ async fn run_tui(app: &mut App) -> Result<()> {
 
             if app.poll_theme() {
                 dirty = true;
+            }
+            // A long-running session still checks for a release once a day.
+            // The handle keeps the short request from being started twice
+            // while it is in flight; the timestamp is recorded when the
+            // result arrives, so failures still wait a full day.
+            active_update = active_update.filter(|handle| !handle.is_finished());
+            if active_update.is_none() && app.update_check_due(util::now_unix()) {
+                let tx = tx.clone();
+                active_update = Some(tokio::spawn(async move {
+                    let found = update::check().await;
+                    let _ = tx.send(Msg::UpdateCheck(found));
+                }));
             }
             // Fill the feed's cards a few at a time. Old handles are dropped
             // as they finish, so a scroll never accumulates tasks.
