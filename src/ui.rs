@@ -676,7 +676,11 @@ fn draw_update(frame: &mut Frame, area: Rect, app: &App, update: &crate::update:
     }
     let width = area.width.saturating_sub(8).clamp(30, 58).min(area.width);
     let rect = centered(area, width, 3);
-    frame.render_widget(Clear, rect);
+    // Clear the whole row band, not just the narrow panel: on a first run the
+    // empty-feed hints sit on the same rows and would otherwise show through
+    // on either side of the notice.
+    let band = Rect::new(area.x, rect.y, area.width, rect.height.min(area.height));
+    frame.render_widget(Clear, band);
 
     let sections = Layout::vertical([
         Constraint::Length(1),
@@ -1161,6 +1165,31 @@ mod tests {
         assert!(text.contains("0.1.0"), "current version is shown");
         assert!(text.contains("0.2.0"), "latest version is shown");
         assert!(text.contains("U open release"));
+    }
+
+    #[test]
+    fn update_notice_covers_first_run_hints_on_its_rows() {
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = app();
+        app.view = View::Browse;
+        app.feed.notice =
+            Some("Welcome to Utui — press ? for keys · run `utui setup` for sign-in".into());
+        app.overlay = Some(Overlay::Update(crate::update::Update {
+            current: "0.1.0".into(),
+            latest: "0.2.0".into(),
+            url: "https://github.com/Bell09/utui/releases".into(),
+        }));
+
+        terminal
+            .draw(|frame| draw(frame, &mut app, Instant::now()))
+            .unwrap();
+        let text = screen_text(&terminal);
+        assert!(text.contains("update available"));
+        assert!(
+            !text.contains("Welcome to Utui"),
+            "the empty-feed hint must not show through the notice"
+        );
     }
 
     #[test]
