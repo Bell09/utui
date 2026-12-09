@@ -469,19 +469,30 @@ async fn read_credentials_with(
         .arg(EXPORT_URL)
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    let output = match tokio::time::timeout(limit, command.output()).await {
-        Err(_) => {
-            return Err(Access::Unreadable(format!(
-                "yt-dlp took longer than {} seconds (is a keyring waiting to be unlocked?)",
-                limit.as_secs()
-            )))
+    // A freshly written yt-dlp (a package upgrade, or a test helper) can be
+    // momentarily busy: the kernel refuses to exec a file another process
+    // still has open for writing. That clears in milliseconds, so try again
+    // instead of claiming yt-dlp is missing.
+    let mut attempts = 0u32;
+    let output = loop {
+        match tokio::time::timeout(limit, command.output()).await {
+            Err(_) => {
+                return Err(Access::Unreadable(format!(
+                    "yt-dlp took longer than {} seconds (is a keyring waiting to be unlocked?)",
+                    limit.as_secs()
+                )))
+            }
+            Ok(Err(error)) if text_file_busy(&error) && attempts < 4 => {
+                attempts += 1;
+                tokio::time::sleep(Duration::from_millis(25 * u64::from(attempts))).await;
+            }
+            Ok(Err(error)) => {
+                return Err(Access::Unreadable(format!(
+                    "could not run yt-dlp (is it installed and on PATH?): {error}"
+                )))
+            }
+            Ok(Ok(output)) => break output,
         }
-        Ok(Err(error)) => {
-            return Err(Access::Unreadable(format!(
-                "could not run yt-dlp (is it installed and on PATH?): {error}"
-            )))
-        }
-        Ok(Ok(output)) => output,
     };
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -499,6 +510,19 @@ async fn read_credentials_with(
             "yt-dlp finished without reading the browser's cookies".to_string(),
         )),
     }
+}
+
+/// `ETXTBSY`: the program is open for writing somewhere (package upgrades
+/// swap binaries like this). Only Unix has the error; elsewhere it is never
+/// the reason a spawn failed.
+#[cfg(unix)]
+fn text_file_busy(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ETXTBSY)
+}
+
+#[cfg(not(unix))]
+fn text_file_busy(_: &io::Error) -> bool {
+    false
 }
 
 fn parse_cookie_jar(text: &str) -> Vec<Cookie> {
@@ -1100,6 +1124,13 @@ mod tests {
             None
         );
         assert_eq!(find("[]"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_binary_is_recognised_for_a_retry() {
+        assert!(text_file_busy(&io::Error::from_raw_os_error(libc::ETXTBSY)));
+        assert!(!text_file_busy(&io::Error::from_raw_os_error(libc::ENOENT)));
     }
 
     #[test]
