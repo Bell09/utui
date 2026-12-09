@@ -1,6 +1,6 @@
 [package]
 name = "utui"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.86"
 description = "A blazing-fast terminal YouTube browser built in Rust"

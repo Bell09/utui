@@ -1,7 +1,7 @@
 # Maintainer: castillo <castillo@users.noreply.github.com>
 #
 # Publish steps (once per release):
-#   1. On GitHub: tag the release `v<pkgver>` (e.g. v0.1.0) and push the tag.
+#   1. On GitHub: tag the release `v<pkgver>` (e.g. v0.2.0) and push the tag.
 #   2. Replace sha256sums SKIP with the real hash of the release tarball:
 #        curl -sL https://github.com/Bell09/utui/archive/refs/tags/v<pkgver>.tar.gz | sha256sum
 #   3. git clone https://aur.archlinux.org/utui.git
@@ -12,7 +12,7 @@
 # `git clone https://aur.archlinux.org/utui.git && cd utui && makepkg -si`.
 
 pkgname=utui
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="A blazing-fast terminal YouTube browser built in Rust"
 arch=('x86_64')
