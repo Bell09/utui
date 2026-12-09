@@ -321,6 +321,8 @@ pub enum Msg {
         id: u64,
         result: Result<FeedData, String>,
     },
+    /// View counts that finished loading after the feed was already shown.
+    Views(Vec<(String, u64)>),
     DownloadProgress {
         id: u64,
         percent: u8,
@@ -1909,6 +1911,21 @@ impl App {
                 }
             }
             Msg::AccountName(name) => self.account_name = name,
+            // Results are already on screen; fill in what the background
+            // lookup found. A video that already has a count (a cached feed,
+            // or a second update) is left alone.
+            Msg::Views(updates) => {
+                for (id, views) in updates {
+                    if let Some(video) = self
+                        .feed
+                        .items
+                        .iter_mut()
+                        .find(|video| video.id == id && video.view_count.is_none())
+                    {
+                        video.view_count = Some(views);
+                    }
+                }
+            }
             Msg::UpdateCheck(update) => {
                 // Record the attempt whether or not a release was found, so
                 // the next check waits a full day. Errors stay silent.

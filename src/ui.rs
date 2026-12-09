@@ -490,27 +490,32 @@ fn quadrant_span(pixels: &[image::Rgba<u8>; 4]) -> Span<'static> {
         }
     }
     let background = (0..4).max_by_key(|&i| counts[i]).unwrap_or(0);
-    let minority: Vec<usize> = (0..4)
-        .filter(|&i| pixels[i] != pixels[background])
-        .collect();
+    // At most four entries, so this stays on the stack: the cover grid calls
+    // this once per cell on every frame.
+    let mut minority = [0usize; 4];
+    let mut distinct = 0usize;
+    for (i, &pixel) in pixels.iter().enumerate() {
+        if pixel != pixels[background] {
+            minority[distinct] = i;
+            distinct += 1;
+        }
+    }
 
-    if minority.is_empty() {
+    if distinct == 0 {
         return Span::styled(" ", Style::default().bg(color(&pixels[background])));
     }
-    if minority.len() == 3 {
-        // One background pixel among three: paint it as the foreground.
-        let only = (0..4)
-            .find(|&i| pixels[i] == pixels[background])
-            .unwrap_or(0);
-        let glyph = ["▘", "▝", "▖", "▗"][only];
+    if distinct == 3 {
+        // One background pixel among three distinct colours: paint it as the
+        // foreground against the first minority colour.
+        let glyph = ["▘", "▝", "▖", "▗"][background];
         return Span::styled(
             glyph,
             Style::default()
-                .fg(color(&pixels[only]))
+                .fg(color(&pixels[background]))
                 .bg(color(&pixels[minority[0]])),
         );
     }
-    let glyph = match minority.len() {
+    let glyph = match distinct {
         1 => ["▘", "▝", "▖", "▗"][minority[0]],
         2 => match (minority[0], minority[1]) {
             (0, 1) => "▀",

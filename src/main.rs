@@ -57,31 +57,22 @@ fn install_signal_handlers() {
     }
 }
 
-/// Cover files are a rebuildable cache; none of them should outlive the run
-/// that downloaded them.
-fn clear_cover_caches(paths: &config::Paths) {
-    for dir in [paths.thumb_cache_dir(), paths.thumbnail_hd_dir()] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
 /// The work a panic does before the process aborts: free the terminal's
-/// inline images, leave the alternate screen, and drop the cover caches.
-fn panic_cleanup(paths: &config::Paths) {
+/// inline images and leave the alternate screen. The on-disk cover cache is
+/// deliberately kept: it is pruned on write and makes the next launch fast.
+fn panic_cleanup() {
     let mut out = io::stdout();
     let _ = out.write_all(&kitty_art::emergency_cleanup());
     let _ = out.flush();
     ratatui::restore();
-    clear_cover_caches(paths);
 }
 
-/// Restore the terminal and clear the cover caches when a panic escapes.
-/// With `panic = "abort"` no destructor runs, so the hook is the only place
-/// that can put the terminal back.
-fn install_panic_hook(paths: config::Paths) {
+/// Restore the terminal when a panic escapes. With `panic = "abort"` no
+/// destructor runs, so the hook is the only place that can put it back.
+fn install_panic_hook() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        panic_cleanup(&paths);
+        panic_cleanup();
         default(info);
     }));
 }
@@ -271,7 +262,7 @@ async fn run_tui(app: &mut App) -> Result<()> {
     // everywhere else the cards keep their quadrant-block art.
     app.enable_kitty_cards();
     install_signal_handlers();
-    install_panic_hook(app.paths.clone());
+    install_panic_hook();
     // Fetch the signed-in account name in the background for the header.
     if let Some(browser) = app.config.cookies_browser.clone() {
         let tx = tx.clone();
@@ -346,8 +337,23 @@ async fn run_tui(app: &mut App) -> Result<()> {
                 let tx = tx.clone();
                 active_fetch = Some(tokio::spawn(async move {
                     let id = spec.id;
-                    let result = yt::fetch(&spec).await.map_err(|error| error.to_string());
+                    let outcome = yt::fetch_quick(&spec).await;
+                    // The grid paints as soon as yt-dlp returns. View counts
+                    // cost one round trip per video, so they are looked up
+                    // afterwards and sent as a second message.
+                    let pending = match &outcome {
+                        Ok(data) if spec.wants_view_counts() => yt::missing_view_ids(&data.items),
+                        _ => Vec::new(),
+                    };
+                    let result = outcome.map_err(|error| error.to_string());
                     let _ = tx.send(Msg::Feed { id, result });
+                    if !pending.is_empty() {
+                        let updates = yt::fetch_view_counts(pending).await;
+                        if !updates.is_empty() {
+                            yt::update_cached_views(&spec, &updates);
+                            let _ = tx.send(Msg::Views(updates));
+                        }
+                    }
                 }));
             }
 
@@ -517,7 +523,6 @@ async fn run_tui(app: &mut App) -> Result<()> {
             let _ = out.flush();
         }
     }
-    clear_cover_caches(&app.paths);
     ratatui::restore();
     if let Err(error) = app.persist() {
         eprintln!("utui: could not save library: {error}");
@@ -721,12 +726,12 @@ async fn run_download(
 
 #[cfg(test)]
 mod tests {
-    use super::{clear_cover_caches, panic_cleanup, player_args, video_format};
+    use super::{panic_cleanup, player_args, video_format};
     use crate::config::{Config, Paths};
     use crate::yt::Video;
 
     #[test]
-    fn panic_cleanup_drops_both_cover_caches() {
+    fn panic_cleanup_keeps_the_cover_cache() {
         let root = std::env::temp_dir().join(format!("utui-panic-clean-{}", std::process::id()));
         let paths = Paths {
             config_dir: root.join("config"),
@@ -738,12 +743,11 @@ mod tests {
         std::fs::write(paths.thumbnail_file("a"), b"block").unwrap();
         std::fs::write(paths.kitty_thumbnail_file("a"), b"hd").unwrap();
 
-        panic_cleanup(&paths);
+        panic_cleanup();
 
-        assert!(!paths.thumb_cache_dir().exists());
-        assert!(!paths.thumbnail_hd_dir().exists());
-        // The hook may run when nothing was cached; clearing again is fine.
-        clear_cover_caches(&paths);
+        // A crash must not throw away the next launch's covers.
+        assert!(paths.thumbnail_file("a").exists());
+        assert!(paths.kitty_thumbnail_file("a").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

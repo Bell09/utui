@@ -106,6 +106,12 @@ impl FetchSpec {
             bypass_cache: false,
         }
     }
+
+    /// Watch Later and Liked hide the views column, so filling their counts
+    /// would be invisible work.
+    pub fn wants_view_counts(&self) -> bool {
+        !self.url.contains("list=WL") && !self.url.contains("list=LL")
+    }
 }
 
 /// The 1-based item window a page covers: page 1 starts at 1, every later
@@ -200,20 +206,30 @@ pub fn build_search_url(term: &str, sp: &str) -> String {
 }
 
 pub async fn fetch(spec: &FetchSpec) -> Result<FeedData> {
+    fetch_with(spec, true).await
+}
+
+/// Fetch without waiting for view counts. The TUI uses this so results paint
+/// as soon as `yt-dlp` returns; missing counts arrive in a later message.
+pub async fn fetch_quick(spec: &FetchSpec) -> Result<FeedData> {
+    fetch_with(spec, false).await
+}
+
+async fn fetch_with(spec: &FetchSpec, fill_views: bool) -> Result<FeedData> {
     if !spec.bypass_cache {
         if let Some(cached) = read_cache(spec) {
             return Ok(cached);
         }
     }
 
-    let data = fetch_uncached(spec).await?;
+    let data = fetch_uncached(spec, fill_views).await?;
     if !data.items.is_empty() {
         write_cache(spec, &data);
     }
     Ok(data)
 }
 
-async fn fetch_uncached(spec: &FetchSpec) -> Result<FeedData> {
+async fn fetch_uncached(spec: &FetchSpec, fill_views: bool) -> Result<FeedData> {
     let mut command = Command::new("yt-dlp");
     command
         .arg("--dump-single-json")
@@ -286,8 +302,8 @@ async fn fetch_uncached(spec: &FetchSpec) -> Result<FeedData> {
     drop(output);
     let mut items = extract_items(&root, spec.limit);
     // Watch Later and Liked hide the views column, so there is nothing to
-    // fill there.
-    if !spec.url.contains("list=WL") && !spec.url.contains("list=LL") {
+    // fill there. The TUI fills them after showing results instead.
+    if fill_views && spec.wants_view_counts() {
         fill_view_counts(&mut items).await;
     }
     let mut title = root
@@ -368,15 +384,15 @@ fn extract_items(root: &Value, limit: usize) -> Vec<Video> {
     items
 }
 
-/// The items whose view count needs a lookup, capped so a page can never
-/// stall the fetch.
-fn missing_view_ids(items: &[Video]) -> Vec<(usize, String)> {
+/// The videos whose view count still needs a lookup, capped at what one fill
+/// pass may ask for. Returned by id so the TUI can apply the answers even if
+/// the feed has moved on by the time they arrive.
+pub fn missing_view_ids(items: &[Video]) -> Vec<String> {
     items
         .iter()
-        .enumerate()
-        .filter(|(_, video)| video.view_count.is_none())
-        .map(|(index, video)| (index, video.id.clone()))
+        .filter(|video| video.view_count.is_none())
         .take(VIEW_FILL_MAX)
+        .map(|video| video.id.clone())
         .collect()
 }
 
@@ -431,31 +447,86 @@ async fn fill_view_counts(items: &mut [Video]) {
     if missing.is_empty() {
         return;
     }
+    for (id, views) in fetch_view_counts(missing).await {
+        if let Some(video) = items
+            .iter_mut()
+            .find(|video| video.id == id && video.view_count.is_none())
+        {
+            video.view_count = Some(views);
+        }
+    }
+}
+
+/// Look up view counts for `ids` without touching any feed. Results are
+/// returned as they finish, and whatever is still missing when the budget
+/// runs out is simply omitted: callers show what they have and never wait on
+/// the network to paint.
+pub async fn fetch_view_counts(ids: Vec<String>) -> Vec<(String, u64)> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
     let Some(client) = player_client() else {
-        return;
+        return Vec::new();
     };
 
     let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(VIEW_FILL_CONCURRENCY));
     let mut tasks = tokio::task::JoinSet::new();
-    for (index, id) in missing {
+    for id in ids {
         let permits = permits.clone();
         tasks.spawn(async move {
             let _permit = permits.acquire_owned().await.ok()?;
             let views = player_views(client, &id).await?;
-            Some((index, views))
+            Some((id, views))
         });
     }
 
+    let mut found = Vec::new();
     let drain = async {
         while let Some(result) = tasks.join_next().await {
-            if let Ok(Some((index, views))) = result {
-                if let Some(video) = items.get_mut(index) {
-                    video.view_count = Some(views);
-                }
+            if let Ok(Some(pair)) = result {
+                found.push(pair);
             }
         }
     };
     let _ = tokio::time::timeout(VIEW_FILL_BUDGET, drain).await;
+    found
+}
+
+/// Patch a feed cache written by `fetch_quick` with counts that arrived
+/// later, so a repeat search within the cache TTL still shows them.
+pub fn update_cached_views(spec: &FetchSpec, updates: &[(String, u64)]) {
+    if updates.is_empty() {
+        return;
+    }
+    let Some(path) = cache_path(spec) else {
+        return;
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    let Ok(mut cached) = serde_json::from_slice::<CachedFeed>(&bytes) else {
+        return;
+    };
+
+    let mut changed = false;
+    for video in &mut cached.data.items {
+        if video.view_count.is_some() {
+            continue;
+        }
+        if let Some((_, views)) = updates.iter().find(|(id, _)| *id == video.id) {
+            video.view_count = Some(*views);
+            changed = true;
+        }
+    }
+    if !changed {
+        return;
+    }
+    if let Ok(body) = serde_json::to_vec(&CachedFeedRef {
+        saved_at: cached.saved_at,
+        data: &cached.data,
+    }) {
+        let _ = write_atomic(&path, body);
+    }
 }
 
 fn parse_video(
@@ -778,8 +849,57 @@ mod tests {
         ];
         assert_eq!(
             missing_view_ids(&items),
-            vec![(1, "b".to_string()), (3, "d".to_string())]
+            vec!["b".to_string(), "d".to_string()]
         );
+
+        // Watch Later and Liked hide views entirely, so their fetches skip
+        // the lookup.
+        assert!(
+            !FetchSpec::new(0, "https://www.youtube.com/playlist?list=WL", "later")
+                .wants_view_counts()
+        );
+        assert!(
+            !FetchSpec::new(0, "https://www.youtube.com/playlist?list=LL", "liked")
+                .wants_view_counts()
+        );
+        assert!(FetchSpec::new(
+            0,
+            "https://www.youtube.com/results?search_query=x",
+            "search"
+        )
+        .wants_view_counts());
+    }
+
+    #[test]
+    fn late_view_counts_patch_the_feed_cache() {
+        let root = std::env::temp_dir().join(format!("utui-views-cache-{}", std::process::id()));
+        let mut spec = FetchSpec::new(1, "https://example.com/feed", "test");
+        spec.cache_dir = Some(root.join("cache"));
+        let data = FeedData {
+            title: "Test feed".into(),
+            source: spec.url.clone(),
+            items: vec![
+                Video {
+                    id: "a".into(),
+                    view_count: None,
+                    ..Video::default()
+                },
+                Video {
+                    id: "b".into(),
+                    view_count: None,
+                    ..Video::default()
+                },
+            ],
+            fetched_at: now_unix(),
+        };
+        write_cache(&spec, &data);
+
+        update_cached_views(&spec, &[("a".into(), 42)]);
+
+        let cached = read_cache(&spec).expect("cache entry");
+        assert_eq!(cached.items[0].view_count, Some(42));
+        assert_eq!(cached.items[1].view_count, None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
