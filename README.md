@@ -29,6 +29,28 @@ Pull requests are not accepted. Issues for bugs are welcome.
 | **Theming** | Live pywal / wallust / matugen (background stays transparent) |
 | **Scriptable** | `--json` mode |
 
+
+---
+
+## Supported Terminals
+
+Utui works in terminal emulators that support a modern terminal graphics protocol.
+
+| Terminal | Thumbnail rendering |
+|----------|--------------------|
+| **Kitty** | Native image covers |
+| **WezTerm** | Native image covers |
+| **Ghostty** | Native image covers |
+| **Konsole** | Native image covers |
+| Other terminals | Unicode-block thumbnail fallback |
+
+Inside tmux, GNU Screen, or another terminal multiplexer, image covers may fall back to Unicode blocks unless graphics passthrough is configured. You can force the block-art fallback in any terminal with:
+
+```bash
+UTUI_BLOCK_ART=1 utui
+```
+
+
 ---
 
 ## Requirements
