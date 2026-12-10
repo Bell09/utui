@@ -2,7 +2,7 @@
 
 # Utui
 
-**Utui — An elegant, minimalist YouTube experience on your terminal. Lightweight and fast, written in Rust.
+Utui — An elegant, minimalist YouTube experience on your terminal. Lightweight and fast, written in Rust.
 
 ![Utui showing a feed as a grid of cover cards](assets/screenshot.png)
 
