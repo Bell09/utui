@@ -42,7 +42,6 @@ pub fn format_views(views: Option<u64>) -> String {
     }
 }
 
-/// Clip a string to a display width, using an ellipsis when needed.
 pub fn truncate(value: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
@@ -71,7 +70,6 @@ pub fn display_width(value: &str) -> usize {
     UnicodeWidthStr::width(value)
 }
 
-/// Read a percentage from a yt-dlp progress line.
 pub fn parse_percent(line: &str) -> Option<u8> {
     let percent_position = line.rfind('%')?;
     let before = &line[..percent_position];
@@ -102,10 +100,6 @@ pub fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
     Ok(())
 }
 
-/// Keep a cache directory bounded: once it holds more than `keep` files the
-/// oldest are deleted. Called after each cache write, so a directory that is
-/// touched constantly never grows without bound — best effort, and a quiet
-/// directory costs one `read_dir` (skipped entirely under the cap).
 pub fn prune_cache_dir(dir: &Path, keep: usize) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
