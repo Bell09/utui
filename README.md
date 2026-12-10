@@ -10,7 +10,7 @@
 
 ## Project status
 
-Utui is an independently maintained solo project. I’m not accepting pull requests at the moment, but bug reports, reproducible issues, and thoughtful feedback are welcome. Please open an issue before spending time on a proposed change.
+Utui is an independently maintained solo project. Bug reports, ideas, and contributions are welcome. Please open an issue first to discuss larger changes; I review suggestions individually and keep the final direction of the project focused.
 
 ---
 
