@@ -1,31 +1,20 @@
-//! The in-app "a newer release is available" notice.
-//!
-//! GitHub's Releases API is queried at most once a day, off the UI thread. A
-//! successful check only ever *offers* an update: Utui never downloads or
-//! replaces its own binary. Network failures, missing releases and malformed
-//! tags all return `None`, so the check stays silent when it cannot help.
 
 use serde::Deserialize;
 use std::time::Duration;
 
-/// Where `U` sends the user from the update popup. Also the fallback when the
-/// API response omits its own link.
 pub const RELEASES_PAGE: &str = "https://github.com/Bell09/utui/releases";
 
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/Bell09/utui/releases/latest";
 
-/// How often a check may run. The timestamp is persisted with the library, so
-/// restarting Utui does not hammer GitHub.
 pub const CHECK_INTERVAL_SECS: i64 = 24 * 60 * 60;
 
-/// A release newer than the running build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Update {
-    /// Version of the running binary (`CARGO_PKG_VERSION`).
+
     pub current: String,
-    /// Version advertised by the latest GitHub release.
+
     pub latest: String,
-    /// Release page `U` opens in the browser.
+
     pub url: String,
 }
 
@@ -40,7 +29,6 @@ struct LatestRelease {
     prerelease: bool,
 }
 
-/// Ask GitHub for the latest release. Any failure is silent by design.
 pub async fn check() -> Option<Update> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("utui/", env!("CARGO_PKG_VERSION")))
@@ -56,14 +44,11 @@ pub async fn check() -> Option<Update> {
     if !response.status().is_success() {
         return None;
     }
-    // Parsing through `serde_json` keeps reqwest's default feature set lean;
-    // it is already a dependency for the library and feed cache.
+
     let body = response.text().await.ok()?;
     parse_release(&body)
 }
 
-/// Turn a GitHub release response into an update offer. Split out from the
-/// network call so the version rules are testable without a socket.
 fn parse_release(body: &str) -> Option<Update> {
     let release: LatestRelease = serde_json::from_str(body).ok()?;
     if release.draft || release.prerelease {
@@ -89,8 +74,6 @@ pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// The version without a leading `v` and without pre-release/build metadata,
-/// as shown in the popup.
 fn display_version(value: &str) -> Option<String> {
     let trimmed = value.trim().trim_start_matches(['v', 'V']);
     let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
@@ -106,9 +89,6 @@ fn parse_version(value: &str) -> Option<Vec<u64>> {
     (!parts.is_empty()).then_some(parts)
 }
 
-/// Numeric component comparison: `v0.10.0` is newer than `0.9.9`, and a
-/// missing trailing component counts as zero (`1.2` == `1.2.0`). Anything
-/// that does not parse is treated as "not newer" so a stray tag never nags.
 pub fn is_newer(latest: &str, current: &str) -> bool {
     let (Some(latest), Some(current)) = (parse_version(latest), parse_version(current)) else {
         return false;
