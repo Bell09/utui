@@ -8,8 +8,9 @@
 
 </div>
 
-Solo project — Built and maintained by me.
-Pull requests are not accepted. Issues for bugs are welcome.
+## Project status
+
+Utui is an independently maintained solo project. I’m not accepting pull requests at the moment, but bug reports, reproducible issues, and thoughtful feedback are welcome. Please open an issue before spending time on a proposed change.
 
 ---
 
@@ -69,14 +70,27 @@ Rust 1.86+ to build.
 
 ## Install
 
-Install directly with curl (Git is not required):
+### Recommended: inspect, then install
+
+The installer is a shell script that downloads the source archive and builds Utui locally with Cargo. Review it before running it:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/Bell09/utui/master/install.sh
+less install.sh
+sh install.sh
+```
+
+Make sure Rust/Cargo is installed first. The installer may offer to install missing runtime tools through your system package manager.
+
+### Quick install
+
+If you have reviewed and trust the installer, you can run it directly:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Bell09/utui/master/install.sh | sh
 ```
 
-The installer downloads the source archive from GitHub and compiles Utui locally
-with Cargo. Make sure Rust/Cargo is installed first.
+Piping a remote script directly to a shell executes it immediately. Inspecting the script first is the safer option.
 
 Optional install locations:
 
@@ -93,26 +107,6 @@ curl -fsSL https://raw.githubusercontent.com/Bell09/utui/master/install.sh | sh 
 # Uninstall the binary
 curl -fsSL https://raw.githubusercontent.com/Bell09/utui/master/install.sh | sh -s -- --uninstall
 ```
-
-**Arch Linux (AUR) not available right now**
-
-```bash
-paru -S utui   # or yay -S utui
-```
-
----
-
-### Arch Linux & derivatives
-
-Supported distributions:
-
-- **Arch Linux**
-- **Garuda Linux**
-- **CachyOS**
-- **EndeavourOS**
-- **Manjaro**
-- **Artix Linux**
-- **BlackArch Linux**
 
 
 ## Usage
