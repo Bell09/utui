@@ -1,19 +1,14 @@
 #!/bin/sh
-# Dependency-aware source installer for utui.
-#
-#   curl -fsSL https://raw.githubusercontent.com/Bell09/utui/master/install.sh | sh
-#   sh install.sh --system
-#   sh install.sh --prefix ~/bin
-#   sh install.sh --uninstall
-#
-# Downloads the source archive (Git is not required), checks build/runtime
-# dependencies, offers to install missing packages, then builds locally.
+# Build and install Utui from the latest published GitHub release.
+# Git is not required. Review this script before running it.
 set -eu
 
 BIN="utui"
 PREFIX=""
 SYSTEM=0
 UNINSTALL=0
+MIN_RUST_MAJOR=1
+MIN_RUST_MINOR=86
 
 usage() {
     cat <<'EOF'
@@ -21,8 +16,7 @@ Usage: install.sh [--system] [--prefix DIR] [--uninstall]
 
   --system        install to /usr/local/bin (uses sudo when needed)
   --prefix DIR    install to DIR/bin
-  --uninstall     remove the utui binary; configuration and downloads are
-                  left untouched
+  --uninstall     remove the utui binary; configuration and downloads stay
 
 Environment:
   UTUI_INSTALL_DIR  destination directory (default: ~/.local/bin)
@@ -57,9 +51,7 @@ fi
 TARGET="$INSTALL_DIR/$BIN"
 
 remove_file() {
-    if [ ! -e "$1" ] && [ ! -L "$1" ]; then
-        return 0
-    fi
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then return 0; fi
     if [ -w "$(dirname "$1")" ]; then
         rm -f "$1"
     elif command -v sudo >/dev/null 2>&1; then
@@ -78,152 +70,135 @@ if [ "$UNINSTALL" -eq 1 ]; then
         echo "install.sh: $TARGET was not installed; nothing to remove."
     fi
     echo "Configuration and downloads were left untouched."
-    echo "  Settings: ~/.config/utui"
     exit 0
 fi
 
-# Detect the package manager and create package lists for missing commands.
+# Check the minimum Rust version before attempting a build.
+if ! command -v rustc >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
+    echo "Utui requires Rust/Cargo $MIN_RUST_MAJOR.$MIN_RUST_MINOR or newer." >&2
+    echo "Install Rust from https://rustup.rs, then run this installer again." >&2
+    exit 1
+fi
+
+RUST_VERSION=$(rustc --version | awk '{print $2}')
+RUST_MAJOR=${RUST_VERSION%%.*}
+RUST_REMAINDER=${RUST_VERSION#*.}
+RUST_MINOR=${RUST_REMAINDER%%.*}
+case "$RUST_MAJOR:$RUST_MINOR" in
+    *[!0-9:]*|'':*|*:'') echo "Unable to parse rustc version: $RUST_VERSION" >&2; exit 1 ;;
+esac
+if [ "$RUST_MAJOR" -lt "$MIN_RUST_MAJOR" ] ||
+   { [ "$RUST_MAJOR" -eq "$MIN_RUST_MAJOR" ] && [ "$RUST_MINOR" -lt "$MIN_RUST_MINOR" ]; }; then
+    echo "Utui requires Rust $MIN_RUST_MAJOR.$MIN_RUST_MINOR or newer; found $RUST_VERSION." >&2
+    echo "Update Rust with: rustup update stable" >&2
+    exit 1
+fi
+
+# Detect a supported package manager for optional runtime dependency installation.
 detect_packages() {
     PM=""
-    BUILD_PACKAGES=""
-    RUNTIME_PACKAGES=""
-    if command -v pacman >/dev/null 2>&1; then
-        PM=pacman
-        BUILD_PACKAGES="base-devel rust"
-        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
-    elif command -v apt-get >/dev/null 2>&1; then
-        PM=apt
-        BUILD_PACKAGES="build-essential cargo rustc"
-        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
-    elif command -v dnf >/dev/null 2>&1; then
-        PM=dnf
-        BUILD_PACKAGES="gcc gcc-c++ make cargo rust"
-        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
-    elif command -v zypper >/dev/null 2>&1; then
-        PM=zypper
-        BUILD_PACKAGES="gcc gcc-c++ make cargo rust"
-        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
-    elif command -v apk >/dev/null 2>&1; then
-        PM=apk
-        BUILD_PACKAGES="build-base cargo rust"
-        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
-    elif command -v xbps-install >/dev/null 2>&1; then
-        PM=xbps
-        BUILD_PACKAGES="base-devel cargo rust"
-        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
+    if command -v pacman >/dev/null 2>&1; then PM=pacman
+    elif command -v apt-get >/dev/null 2>&1; then PM=apt
+    elif command -v dnf >/dev/null 2>&1; then PM=dnf
+    elif command -v zypper >/dev/null 2>&1; then PM=zypper
+    elif command -v apk >/dev/null 2>&1; then PM=apk
+    elif command -v xbps-install >/dev/null 2>&1; then PM=xbps
     fi
 }
 
 as_root() {
-    if [ "$(id -u)" -eq 0 ]; then
-        "$@"
-    elif command -v sudo >/dev/null 2>&1; then
-        sudo "$@"
-    else
-        echo "install.sh: installing packages requires root or sudo" >&2
-        exit 1
+    if [ "$(id -u)" -eq 0 ]; then "$@"
+    elif command -v sudo >/dev/null 2>&1; then sudo "$@"
+    else echo "Package installation requires root or sudo." >&2; return 1
     fi
 }
 
 install_packages() {
     case "$PM" in
-        pacman) as_root pacman -Syu --needed $1 ;;
-        apt) as_root apt-get update; as_root apt-get install -y $1 ;;
+        pacman) as_root pacman -S --needed $1 ;;
+        apt) as_root apt-get update && as_root apt-get install -y $1 ;;
         dnf) as_root dnf install -y $1 ;;
         zypper) as_root zypper --non-interactive install $1 ;;
         apk) as_root apk add $1 ;;
-        xbps) as_root xbps-install -Syu $1 ;;
+        xbps) as_root xbps-install -S $1 ;;
         *) return 1 ;;
     esac
 }
 
-# Check essential download/build tools plus the runtime tools utui uses.
 missing=""
-for tool in curl tar cargo rustc yt-dlp mpv ffmpeg; do
+for tool in curl tar yt-dlp mpv ffmpeg; do
     command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
 done
 
 if [ -n "$missing" ]; then
+    echo "Missing runtime/download dependencies:$missing"
     detect_packages
     if [ -z "$PM" ]; then
-        echo "Missing dependencies:$missing" >&2
-        echo "No supported package manager found. Install them manually, then rerun." >&2
+        echo "No supported package manager found. Install the missing tools manually." >&2
         exit 1
     fi
-
-    echo "Missing dependencies:$missing"
-    echo "Detected package manager: $PM"
-    echo "The installer can install the required build and runtime packages."
-    if [ -t 0 ]; then
-        printf "Install missing dependencies now? [Y/n] "
-        read answer || answer=""
-        case "$answer" in
-            n|N|no|NO|No) echo "Install the dependencies listed above, then rerun."; exit 1 ;;
-        *) ;;
-        esac
-    else
-        echo "Non-interactive run: attempting package installation."
+    if [ ! -t 0 ]; then
+        echo "Non-interactive install will not change your system packages." >&2
+        echo "Install the missing tools manually, then rerun this script." >&2
+        exit 1
     fi
+    printf "Install these dependencies using $PM? [y/N] "
+    read answer || answer=""
+    case "$answer" in y|Y|yes|YES|Yes) ;; *) echo "Install dependencies manually, then rerun."; exit 1 ;; esac
 
     packages=""
     for tool in $missing; do
         case "$tool" in
             curl|tar) packages="$packages $tool" ;;
-            cargo|rustc)
-                case "$PM" in
-                    pacman) packages="$packages rust" ;;
-                    apt) packages="$packages cargo rustc" ;;
-                    dnf|zypper) packages="$packages cargo rust" ;;
-                    apk|xbps) packages="$packages cargo rust" ;;
-                esac ;;
             yt-dlp) packages="$packages yt-dlp" ;;
             mpv) packages="$packages mpv" ;;
             ffmpeg) packages="$packages ffmpeg" ;;
         esac
     done
-    # Remove duplicate package names before invoking the package manager.
-    unique_packages=""
-    for package in $packages; do
-        case " $unique_packages " in
-            *" $package "*) ;;
-            *) unique_packages="$unique_packages $package" ;;
-        esac
-    done
-    install_packages "$unique_packages"
-
+    install_packages "$packages"
     still_missing=""
-    for tool in curl tar cargo rustc yt-dlp mpv ffmpeg; do
+    for tool in curl tar yt-dlp mpv ffmpeg; do
         command -v "$tool" >/dev/null 2>&1 || still_missing="$still_missing $tool"
     done
     if [ -n "$still_missing" ]; then
-        echo "Still missing after package installation:$still_missing" >&2
-        echo "Install these manually and rerun the installer." >&2
+        echo "Still missing:$still_missing" >&2
         exit 1
     fi
 fi
 
-# When piped from curl, this script has no source tree beside it. Download the
-# repository archive and build from a temporary directory; Git is not needed.
-if [ ! -f Cargo.toml ]; then
-    TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/utui-install.XXXXXX")
-    trap 'rm -rf "$TMP_DIR"' EXIT HUP INT TERM
-    ARCHIVE="$TMP_DIR/utui.tar.gz"
-    echo "Downloading utui source from master..."
-    curl -fsSL "https://codeload.github.com/Bell09/utui/tar.gz/refs/heads/master" -o "$ARCHIVE"
-    tar -xzf "$ARCHIVE" -C "$TMP_DIR" --strip-components=1
-    cd "$TMP_DIR"
-else
+# If run from a source checkout, build that checkout. Otherwise fetch a tagged release.
+if [ -f Cargo.toml ]; then
     HERE=$(CDPATH= cd "$(dirname "$0")" && pwd)
     cd "$HERE"
+else
+    TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/utui-install.XXXXXX")
+    trap 'rm -rf "$TMP_DIR"' EXIT HUP INT TERM
+    API_URL="https://api.github.com/repos/Bell09/utui/releases/latest"
+    echo "Finding the latest published Utui release..."
+    RELEASE_JSON=$(curl -fsSL "$API_URL") || {
+        echo "Could not retrieve the latest release. Check your connection or visit https://github.com/Bell09/utui/releases." >&2
+        exit 1
+    }
+    TAG=$(printf '%s\n' "$RELEASE_JSON" | sed -n 's/^[[:space:]]*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    if [ -z "$TAG" ]; then
+        echo "No published Utui release was found. Visit https://github.com/Bell09/utui/releases." >&2
+        exit 1
+    fi
+    ARCHIVE="$TMP_DIR/utui.tar.gz"
+    echo "Downloading Utui $TAG..."
+    curl -fsSL "https://codeload.github.com/Bell09/utui/tar.gz/refs/tags/$TAG" -o "$ARCHIVE"
+    tar -xzf "$ARCHIVE" -C "$TMP_DIR" --strip-components=1
+    cd "$TMP_DIR"
 fi
 
-echo "Building utui (release)..."
-cargo build --release
+echo "Building Utui (release, locked dependencies)..."
+cargo build --release --locked
 
-if [ -d "$INSTALL_DIR" ] && [ ! -w "$INSTALL_DIR" ]; then
-    as_root install -Dm755 target/release/utui "$TARGET"
+mkdir -p "$INSTALL_DIR"
+if [ -w "$INSTALL_DIR" ]; then
+    install -m755 target/release/utui "$TARGET"
 else
-    install -Dm755 target/release/utui "$TARGET"
+    as_root install -Dm755 target/release/utui "$TARGET"
 fi
 
 echo "Installed $TARGET"
@@ -231,4 +206,4 @@ case ":$PATH:" in
     *":$INSTALL_DIR:"*) ;;
     *) echo "Add $INSTALL_DIR to PATH to run it by name." ;;
 esac
-echo "Run: $BIN"
+echo "Run: utui"
