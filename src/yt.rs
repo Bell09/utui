@@ -6,16 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
 
-/// How many view-count lookups one fetch may make, how many run at once,
-/// and how long they may take before the missing counts stay unknown.
 const VIEW_FILL_MAX: usize = 60;
 const VIEW_FILL_CONCURRENCY: usize = 8;
 const VIEW_FILL_BUDGET: Duration = Duration::from_secs(12);
-/// Feed cards never show descriptions, and the saved state file holds many of
-/// them. Keeping only a short prefix means feeds, saved videos and the on-disk
-/// state stay small even when YouTube returns a multi-kilobyte description.
 const MAX_DESCRIPTION_WIDTH: usize = 600;
-/// The WEB client version the player endpoint expects.
 const INNERTUBE_CLIENT: &str = "2.20241126.01.00";
 
 pub const DEFAULT_SEARCH_SP: &str = "EgIQAQ%253D%253D";
@@ -81,8 +75,6 @@ pub struct FetchSpec {
     pub url: String,
     pub label: String,
     pub limit: usize,
-    /// 1-based page window into the list, exactly like yt-x: page N fetches
-    /// items `(N-1)*limit+1 ..= N*limit` via `--playlist-start/--playlist-end`.
     pub page: usize,
     pub cookies_browser: Option<String>,
     pub requires_auth: bool,
@@ -107,15 +99,11 @@ impl FetchSpec {
         }
     }
 
-    /// Watch Later and Liked hide the views column, so filling their counts
-    /// would be invisible work.
     pub fn wants_view_counts(&self) -> bool {
         !self.url.contains("list=WL") && !self.url.contains("list=LL")
     }
 }
 
-/// The 1-based item window a page covers: page 1 starts at 1, every later
-/// page continues where the previous one ended.
 fn playlist_window(page: usize, limit: usize) -> (usize, usize) {
     let limit = limit.max(1);
     let start = (page.max(1) - 1) * limit + 1;
@@ -129,8 +117,6 @@ pub struct SearchPlan {
     pub filter: Option<String>,
 }
 
-/// A single colon filter is supported, matching YouTube's own UI model.
-/// It can appear at the beginning or end of the query.
 pub fn parse_search(input: &str) -> SearchPlan {
     let tokens: Vec<&str> = input.split_whitespace().collect();
     let mut filter_index = None;
@@ -209,8 +195,6 @@ pub async fn fetch(spec: &FetchSpec) -> Result<FeedData> {
     fetch_with(spec, true).await
 }
 
-/// Fetch without waiting for view counts. The TUI uses this so results paint
-/// as soon as `yt-dlp` returns; missing counts arrive in a later message.
 pub async fn fetch_quick(spec: &FetchSpec) -> Result<FeedData> {
     fetch_with(spec, false).await
 }
@@ -260,9 +244,6 @@ async fn fetch_uncached(spec: &FetchSpec, fill_views: bool) -> Result<FeedData> 
 
     command.arg("--").arg(&spec.url).kill_on_drop(true);
 
-    // Paged fetches walk more continuation chunks before their window opens
-    // (--playlist-start 151 must extract 150 entries first), so they get
-    // twice the runway before the spinner gives up.
     let timeout_secs = if spec.page > 1 { 150 } else { 75 };
     let output = tokio::time::timeout(Duration::from_secs(timeout_secs), command.output())
         .await
@@ -296,13 +277,8 @@ async fn fetch_uncached(spec: &FetchSpec, fill_views: bool) -> Result<FeedData> 
 
     let root: Value =
         serde_json::from_slice(&output.stdout).context("yt-dlp returned invalid JSON")?;
-    // The parsed tree owns its own data, so release the raw JSON now: on a
-    // long playlist it is the single largest allocation in the process, and
-    // the extracted video list should not have to coexist with it.
     drop(output);
     let mut items = extract_items(&root, spec.limit);
-    // Watch Later and Liked hide the views column, so there is nothing to
-    // fill there. The TUI fills them after showing results instead.
     if fill_views && spec.wants_view_counts() {
         fill_view_counts(&mut items).await;
     }
@@ -353,9 +329,6 @@ fn extract_items(root: &Value, limit: usize) -> Vec<Video> {
 
     let mut seen = std::collections::HashSet::new();
     let mut items = Vec::new();
-    // Push one entry, stopping once the window is full. Borrowing the parsed
-    // entries instead of cloning the whole JSON array keeps the peak memory
-    // of a large playlist close to the finished list rather than twice it.
     let mut take = |entry: &Value| -> bool {
         if entry.is_null() {
             return false;
@@ -376,7 +349,6 @@ fn extract_items(root: &Value, limit: usize) -> Vec<Video> {
                 }
             }
         }
-        // A single-video URL has no entries array; the root is the entry.
         None => {
             take(root);
         }
@@ -384,9 +356,6 @@ fn extract_items(root: &Value, limit: usize) -> Vec<Video> {
     items
 }
 
-/// The videos whose view count still needs a lookup, capped at what one fill
-/// pass may ask for. Returned by id so the TUI can apply the answers even if
-/// the feed has moved on by the time they arrive.
 pub fn missing_view_ids(items: &[Video]) -> Vec<String> {
     items
         .iter()
@@ -396,7 +365,6 @@ pub fn missing_view_ids(items: &[Video]) -> Vec<String> {
         .collect()
 }
 
-/// One shared HTTP client for the player endpoint.
 fn player_client() -> Option<&'static reqwest::Client> {
     static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
     CLIENT
@@ -410,8 +378,6 @@ fn player_client() -> Option<&'static reqwest::Client> {
         .as_ref()
 }
 
-/// One YouTube player call. `videoDetails.viewCount` carries the view count;
-/// public videos need no cookies.
 async fn player_views(client: &reqwest::Client, id: &str) -> Option<u64> {
     let body = serde_json::json!({
         "context": { "client": {
@@ -438,10 +404,6 @@ async fn player_views(client: &reqwest::Client, id: &str) -> Option<u64> {
         .ok()
 }
 
-/// Flat playlist extraction never reports view counts, so the home feed and
-/// playlist pages arrive with none. Ask the player endpoint for just the
-/// missing ones — a few at once, within a short budget — and leave the rest
-/// unknown if the network gives up.
 async fn fill_view_counts(items: &mut [Video]) {
     let missing = missing_view_ids(items);
     if missing.is_empty() {
@@ -457,10 +419,6 @@ async fn fill_view_counts(items: &mut [Video]) {
     }
 }
 
-/// Look up view counts for `ids` without touching any feed. Results are
-/// returned as they finish, and whatever is still missing when the budget
-/// runs out is simply omitted: callers show what they have and never wait on
-/// the network to paint.
 pub async fn fetch_view_counts(ids: Vec<String>) -> Vec<(String, u64)> {
     if ids.is_empty() {
         return Vec::new();
@@ -492,8 +450,6 @@ pub async fn fetch_view_counts(ids: Vec<String>) -> Vec<(String, u64)> {
     found
 }
 
-/// Patch a feed cache written by `fetch_quick` with counts that arrived
-/// later, so a repeat search within the cache TTL still shows them.
 pub fn update_cached_views(spec: &FetchSpec, updates: &[(String, u64)]) {
     if updates.is_empty() {
         return;
@@ -752,9 +708,6 @@ fn read_cache(spec: &FetchSpec) -> Option<FeedData> {
     }
 }
 
-/// Feed cache files are tiny but unbounded in number (one per URL window);
-/// this cap keeps `~/.cache/utui/feeds` a small directory — the oldest
-/// entries fall off on every write past it.
 const MAX_FEED_CACHE_FILES: usize = 64;
 
 fn write_cache(spec: &FetchSpec, data: &FeedData) {
@@ -767,9 +720,6 @@ fn write_cache(spec: &FetchSpec, data: &FeedData) {
     if std::fs::create_dir_all(parent).is_err() {
         return;
     }
-    // Serialize the borrowed feed straight into the output buffer: cloning
-    // the whole `FeedData` here would double every title and description just
-    // to write them to disk.
     let mut body = Vec::with_capacity(1024 + data.items.len() * 256);
     if serde_json::to_writer(
         &mut body,
@@ -852,8 +802,6 @@ mod tests {
             vec!["b".to_string(), "d".to_string()]
         );
 
-        // Watch Later and Liked hide views entirely, so their fetches skip
-        // the lookup.
         assert!(
             !FetchSpec::new(0, "https://www.youtube.com/playlist?list=WL", "later")
                 .wants_view_counts()
@@ -904,8 +852,6 @@ mod tests {
 
     #[test]
     fn single_video_roots_become_one_entry() {
-        // A plain watch URL makes yt-dlp emit the video itself, not an
-        // `entries` array; it must still come back as a one-item feed.
         let root = json!({"id": "solo", "title": "Only video"});
         let items = extract_items(&root, 50);
         assert_eq!(items.len(), 1);
@@ -997,7 +943,6 @@ mod tests {
         assert_eq!(playlist_window(1, 30), (1, 30));
         assert_eq!(playlist_window(2, 30), (31, 60));
         assert_eq!(playlist_window(3, 30), (61, 90));
-        // A degenerate limit never yields an inverted window.
         assert_eq!(playlist_window(2, 0), (2, 2));
     }
 

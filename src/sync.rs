@@ -1,13 +1,3 @@
-//! Account sync: real likes and Watch Later writes against YouTube.
-//!
-//! Utui signs YouTube's logged-in web API (innertube) requests the way the
-//! web client does — SAPISIDHASH over the browser's session cookies — and
-//! sends them with `reqwest`. The one thing borrowed from yt-dlp is the
-//! cookie jar: yt-dlp already understands every browser, profile and keyring
-//! (the same `--cookies-from-browser` spec the feeds use), so each action asks
-//! `yt-dlp` to export the jar into a private temporary directory, keeps the
-//! YouTube cookies in memory, and deletes the export right away.
-
 use anyhow::{anyhow, bail, Result};
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
@@ -27,13 +17,8 @@ const CLIENT_FALLBACK_VERSION: &str = "2.20260101.00.00";
 const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
-/// Keyrings can sit on an unlock prompt, so the export gets real runway.
 const COOKIE_EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
-/// The web client version barely moves; one front-page fetch serves a session.
 const WEB_CLIENT_TTL: Duration = Duration::from_secs(60 * 60);
-/// What yt-dlp is asked to "download" for the export. No extractor claims it
-/// and the generic one rejects the scheme locally, so nothing touches the
-/// network; yt-dlp still loads the browser cookies and saves the jar on exit.
 const EXPORT_URL: &str = "utui-cookie-export:";
 const NOT_SIGNED_IN: &str = "not signed in: no SAPISID cookie found in the browser jar";
 
@@ -50,7 +35,6 @@ impl SyncAction {
         }
     }
 
-    /// The innertube endpoint and request body (minus the client context).
     fn request(&self) -> (&'static str, Value) {
         match self {
             Self::Like { video_id, on } => (
@@ -78,7 +62,6 @@ impl SyncAction {
         }
     }
 
-    /// Decide whether YouTube accepted the action from its response body.
     fn check(&self, response: &Value) -> Result<()> {
         let status = response.get("status").and_then(Value::as_str);
         match self {
@@ -112,23 +95,13 @@ impl SyncAction {
     }
 }
 
-/// Outcome of the offline session check: whether the browser's cookie jar
-/// carries a signed-in YouTube session.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Session {
-    /// A YouTube session (SAPISID cookie) was found in the jar.
     SignedIn,
-    /// Cookies read fine, but there is no YouTube session in them.
     SignedOut(String),
-    /// The jar could not be read (locked profile, yt-dlp missing, …).
     Unknown(String),
 }
 
-/// Read the cookie jar offline (no network) and classify the session.
-///
-/// A failure to *read* is deliberately not the same as being signed out:
-/// a locked Chrome database or a missing `yt-dlp` says nothing about the
-/// account state.
 pub async fn session_check(browser: &str) -> Session {
     match read_credentials(browser).await {
         Ok(_) => Session::SignedIn,
@@ -137,9 +110,6 @@ pub async fn session_check(browser: &str) -> Session {
     }
 }
 
-/// The signed-in account's display name for the header, or `None` when it
-/// cannot be read (signed out, offline, unreadable jar). Never fails the
-/// caller: the name is decoration, the app works without it.
 pub async fn account_name(browser: &str) -> Option<String> {
     let credentials = read_credentials(browser).await.ok()?;
     let body = Api::youtube()
@@ -150,7 +120,6 @@ pub async fn account_name(browser: &str) -> Option<String> {
     find_account_name(&document)
 }
 
-/// Run one sync action and return the success summary.
 pub async fn run(action: &SyncAction, browser: &str) -> Result<String> {
     if !is_video_id(action.video_id()) {
         bail!("not a video id: {:?}", action.video_id());
@@ -179,7 +148,6 @@ fn is_video_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-/// First `max` characters of `text` (never splits a UTF-8 sequence).
 fn prefix(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
@@ -190,9 +158,7 @@ fn unix_now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-// ── cookies ────────────────────────────────────────────────────────────────
 
-/// Why no usable session was obtained from the browser.
 #[derive(Debug)]
 enum Access {
     SignedOut,
@@ -210,13 +176,10 @@ impl fmt::Display for Access {
 
 impl std::error::Error for Access {}
 
-/// One line of a Netscape cookie file. `Debug` hides the value on purpose:
-/// these are session credentials and must never reach a log or a toast.
 struct Cookie {
     domain: String,
     include_subdomains: bool,
     path: String,
-    /// Unix seconds; `0` marks a session cookie.
     expires: u64,
     name: String,
     value: String,
@@ -232,7 +195,6 @@ impl fmt::Debug for Cookie {
 }
 
 impl Cookie {
-    /// Would a cookie jar send this cookie to `host` for a request to `path`?
     fn applies_to(&self, host: &str, path: &str, now: u64) -> bool {
         if self.expires != 0 && self.expires <= now {
             return false;
@@ -258,7 +220,6 @@ impl Cookie {
 }
 
 fn parse_cookie_line(line: &str) -> Option<Cookie> {
-    // yt-dlp marks HttpOnly cookies with a comment-looking prefix.
     let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
     if line.is_empty() || line.starts_with('#') {
         return None;
@@ -284,7 +245,6 @@ fn parse_cookie_line(line: &str) -> Option<Cookie> {
     })
 }
 
-/// The three cookies a SAPISIDHASH is derived from; the first of each wins.
 #[derive(Default)]
 struct Sids {
     sapisid: Option<String>,
@@ -312,15 +272,12 @@ impl Sids {
     }
 }
 
-/// The YouTube cookies of a signed-in browser session, held in memory only.
 struct Credentials {
     cookies: Vec<Cookie>,
     sids: Sids,
 }
 
 impl Credentials {
-    /// `None` when the jar has no YouTube session. Cookies of every other
-    /// site are dropped here: nothing else in the jar is ever needed.
     fn from_jar(cookies: Vec<Cookie>) -> Option<Self> {
         let cookies: Vec<Cookie> = cookies
             .into_iter()
@@ -330,7 +287,6 @@ impl Credentials {
         (!sids.is_empty()).then_some(Self { cookies, sids })
     }
 
-    /// The `Cookie` header a browser would send to `host` for `path`.
     fn cookie_header(&self, host: &str, path: &str, now: u64) -> String {
         let mut pairs: Vec<String> = Vec::new();
         for cookie in &self.cookies {
@@ -356,7 +312,6 @@ fn sha1_hex(input: &str) -> String {
         })
 }
 
-/// Mirror yt-dlp's YouTube SAPISIDHASH construction.
 fn authorization(sids: &Sids, now: u64, origin: &str) -> String {
     let primary = sids.sapisid.as_ref().or(sids.three_p.as_ref());
     let mut entries: Vec<(&str, &String)> = Vec::new();
@@ -381,15 +336,11 @@ fn authorization(sids: &Sids, now: u64, origin: &str) -> String {
         .join(" ")
 }
 
-/// A fresh directory only this user can enter, removed when dropped (also
-/// when the owning task is aborted mid-export).
 struct PrivateDir(PathBuf);
 
 impl PrivateDir {
     fn create() -> io::Result<Self> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        // $XDG_RUNTIME_DIR is a per-user tmpfs on most Linux desktops, so the
-        // export normally never reaches persistent storage.
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|dir| dir.is_absolute() && dir.is_dir())
@@ -403,8 +354,6 @@ impl PrivateDir {
                 "utui-cookies-{}-{nanos}-{serial}",
                 std::process::id()
             ));
-            // Exclusive creation: an existing path (or a planted symlink)
-            // makes this fail instead of being adopted.
             match create_private_dir(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -443,9 +392,6 @@ async fn read_credentials(browser: &str) -> Result<Credentials, Access> {
     read_credentials_with(OsStr::new("yt-dlp"), browser, COOKIE_EXPORT_TIMEOUT).await
 }
 
-/// Have `program` (yt-dlp) export the browser's cookies and keep the YouTube
-/// ones. The export "download" always fails by design, so the exit status says
-/// nothing: the saved jar is the result, and its absence is the failure.
 async fn read_credentials_with(
     program: &OsStr,
     browser: &str,
@@ -469,10 +415,6 @@ async fn read_credentials_with(
         .arg(EXPORT_URL)
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    // A freshly written yt-dlp (a package upgrade, or a test helper) can be
-    // momentarily busy: the kernel refuses to exec a file another process
-    // still has open for writing. That clears in milliseconds, so try again
-    // instead of claiming yt-dlp is missing.
     let mut attempts = 0u32;
     let output = loop {
         match tokio::time::timeout(limit, command.output()).await {
@@ -502,9 +444,6 @@ async fn read_credentials_with(
     };
     match Credentials::from_jar(parse_cookie_jar(&String::from_utf8_lossy(&bytes))) {
         Some(credentials) => Ok(credentials),
-        // A jar without a session only means "signed out" if yt-dlp really
-        // read the browser (it says "Extracted N cookies"); an untouched jar
-        // would otherwise be misread as a signed-out account.
         None if stdout.contains("Extracted") => Err(Access::SignedOut),
         None => Err(Access::Unreadable(
             "yt-dlp finished without reading the browser's cookies".to_string(),
@@ -512,9 +451,6 @@ async fn read_credentials_with(
     }
 }
 
-/// `ETXTBSY`: the program is open for writing somewhere (package upgrades
-/// swap binaries like this). Only Unix has the error; elsewhere it is never
-/// the reason a spawn failed.
 #[cfg(unix)]
 fn text_file_busy(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::ETXTBSY)
@@ -529,7 +465,6 @@ fn parse_cookie_jar(text: &str) -> Vec<Cookie> {
     text.lines().filter_map(parse_cookie_line).collect()
 }
 
-/// The reason yt-dlp gave for not producing a jar, from its stderr.
 fn failure_reason(stderr: &str) -> String {
     let lines = || {
         stderr
@@ -550,7 +485,6 @@ fn failure_reason(stderr: &str) -> String {
         )
 }
 
-// ── innertube ──────────────────────────────────────────────────────────────
 
 #[derive(Clone)]
 struct WebClient {
@@ -558,7 +492,6 @@ struct WebClient {
     version: String,
 }
 
-/// An innertube endpoint root plus its cached web-client identity.
 struct Api {
     origin: String,
     host: String,
@@ -583,8 +516,6 @@ impl Api {
         API.get_or_init(|| Api::new(ORIGIN))
     }
 
-    /// Live clientVersion / INNERTUBE key from the web front page, falling
-    /// back to baked-in values when the page cannot be read.
     async fn web_client(&self, credentials: &Credentials) -> WebClient {
         let cached = {
             let slot = self
@@ -628,11 +559,6 @@ impl Api {
         parse_web_client(&String::from_utf8_lossy(&body))
     }
 
-    /// POST one innertube call with the WEB client's request context.
-    ///
-    /// Every call needs the context, and playlist edits in particular are
-    /// refused with FAILED_PRECONDITION without it — the failure that made
-    /// Watch Later removals bounce before.
     async fn post(&self, credentials: &Credentials, path: &str, body: Value) -> Result<String> {
         let client = http()?;
         let web = self.web_client(credentials).await;
@@ -697,7 +623,6 @@ impl Api {
     }
 }
 
-/// One HTTP client for every sync call, so later actions reuse its pool.
 fn http() -> Result<&'static reqwest::Client> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     if let Some(client) = CLIENT.get() {
@@ -717,8 +642,6 @@ fn http() -> Result<&'static reqwest::Client> {
     Ok(CLIENT.get_or_init(|| built))
 }
 
-/// Flatten a reqwest error and its causes into one line, without the request
-/// URL (which carries the API key as a query parameter).
 fn describe(error: reqwest::Error) -> String {
     let error = error.without_url();
     let mut text = error.to_string();
@@ -745,7 +668,6 @@ fn parse_web_client(body: &str) -> Option<WebClient> {
     })
 }
 
-/// First `"name" : "value"` pair in `body` whose value passes `valid`.
 fn quoted_value<'a>(body: &'a str, name: &str, valid: impl Fn(&str) -> bool) -> Option<&'a str> {
     let needle = format!("\"{name}\"");
     let mut from = 0;
@@ -767,10 +689,7 @@ fn quoted_value<'a>(body: &'a str, name: &str, valid: impl Fn(&str) -> bool) -> 
     None
 }
 
-// ── account name ───────────────────────────────────────────────────────────
 
-/// JSON that keeps object fields in document order. `serde_json::Value`
-/// sorts them, which would change which `accountName` is "first".
 enum Doc {
     Object(Vec<(String, Doc)>),
     Array(Vec<Doc>),
@@ -841,10 +760,6 @@ fn field<'a>(fields: &'a [(String, Doc)], name: &str) -> Option<&'a Doc> {
         .map(|(_, value)| value)
 }
 
-/// Recursive search for the signed-in account's display name.
-///
-/// account_menu nests it in a few shapes across client versions: a plain
-/// string, or a `runs` list. Mirror ytmtui and take the first hit.
 fn find_account_name(document: &Doc) -> Option<String> {
     match document {
         Doc::Object(fields) => {
@@ -902,8 +817,6 @@ mod tests {
         assert_eq!(sha1_hex("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
     }
 
-    /// Expected strings come from running the original sync.py helper's
-    /// `authorization()` with now = 1700000000.
     #[test]
     fn authorization_matches_the_python_helper() {
         let now = 1_700_000_000;
@@ -917,7 +830,6 @@ mod tests {
              SAPISID1PHASH 1700000000_adb2dc6abc0b80875a698fd1aabb97220c1d9e51 \
              SAPISID3PHASH 1700000000_0541f92aea9ddd16d02d9ed86e62c1b39af40ebb"
         );
-        // Without SAPISID the 3P value stands in for the primary scheme.
         assert_eq!(
             authorization(&sids(None, None, Some("threep")), now, ORIGIN),
             "SAPISIDHASH 1700000000_0541f92aea9ddd16d02d9ed86e62c1b39af40ebb \
@@ -1104,13 +1016,11 @@ mod tests {
             find(r#"{"accountName":{"runs":[{"text":"Run Name"}]}}"#).as_deref(),
             Some("Run Name")
         );
-        // A name on the object itself beats one nested deeper (python parity).
         assert_eq!(
             find(r#"{"a":{"accountName":{"runs":[{"text":"Run Name"}]}},"accountName":"Plain"}"#)
                 .as_deref(),
             Some("Plain")
         );
-        // Document order, not alphabetical order, decides: "z" comes first.
         assert_eq!(
             find(r#"{"z":{"accountName":"Zed"},"a":{"accountName":"Ay"}}"#).as_deref(),
             Some("Zed")
@@ -1172,11 +1082,7 @@ mod tests {
         assert!(!path.exists());
     }
 
-    // ── fake yt-dlp ────────────────────────────────────────────────────────
 
-    /// A shell script standing in for yt-dlp. `body` runs after `$jar` (the
-    /// path given to --cookies) is set; the jar's directory is also written to
-    /// `seen` so a test can check it was cleaned up.
     #[cfg(unix)]
     fn fake_yt_dlp(root: &Path, body: &str) -> (PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
@@ -1233,7 +1139,6 @@ mod tests {
         );
         assert!(!jar_dir.exists());
 
-        // Read fine, no YouTube session in it: signed out.
         let (result, _) = export_with(
             "printf '# Netscape HTTP Cookie File\\n' > \"$jar\"\necho 'Extracted 0 cookies from firefox'\nexit 1",
             limit,
@@ -1241,7 +1146,6 @@ mod tests {
         .await;
         assert!(matches!(result.err(), Some(Access::SignedOut)));
 
-        // A jar yt-dlp never filled is not evidence of a signed-out account.
         let (result, _) = export_with(
             "printf '# Netscape HTTP Cookie File\\n' > \"$jar\"\nexit 1",
             limit,
@@ -1272,10 +1176,7 @@ mod tests {
         assert!(!jar_dir.exists());
     }
 
-    // ── mock YouTube ───────────────────────────────────────────────────────
 
-    /// Answer each connection on `listener` with the next canned
-    /// `(status line, body)`, returning every raw request that was received.
     fn serve(
         listener: TcpListener,
         replies: Vec<(&'static str, String)>,
@@ -1349,7 +1250,6 @@ mod tests {
 
         let summary = perform(&api, &credentials, &action).await.expect("sync");
         assert_eq!(summary, "watchlater add");
-        // The second call reuses the cached client identity: no extra front-page fetch.
         perform(&api, &credentials, &action)
             .await
             .expect("sync again");
@@ -1404,7 +1304,6 @@ mod tests {
             vec![
                 ("500 Internal Server Error", "no client here".to_string()),
                 ("403 Forbidden", r#"{"error":"nope"}"#.to_string()),
-                // A fallback identity is not cached, so the page is retried.
                 ("500 Internal Server Error", "no client here".to_string()),
                 ("200 OK", r#"{"status":"STATUS_FAILED"}"#.to_string()),
             ],
@@ -1416,8 +1315,6 @@ mod tests {
             on: true,
         };
 
-        // The front page failing falls back to the baked-in client, and the
-        // call goes ahead: the 403 below is the API's answer, not the page's.
         let error = perform(&api, &credentials, &like).await.unwrap_err();
         assert_eq!(
             error.to_string(),

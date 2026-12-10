@@ -28,26 +28,17 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-/// Visible card covers download and decode a few at a time. More would spike
-/// memory while a whole page of JPEGs is being decoded; fewer would leave the
-/// grid visibly filling in.
 const COVER_FETCH_CONCURRENCY: usize = 3;
 
-/// Set by the signal handler; the event loop turns it into the normal
-/// shutdown so images, caches and the terminal are still cleaned up.
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(signal: libc::c_int) {
     INTERRUPTED.store(true, Ordering::SeqCst);
-    // Keep the default action for a second signal, so a stuck cleanup can
-    // still be killed.
     unsafe {
         libc::signal(signal, libc::SIG_DFL);
     }
 }
 
-/// Turn SIGINT/SIGTERM/SIGHUP into a flag the event loop polls. Without this,
-/// a `kill` would leave the alternate screen and its inline images behind.
 fn install_signal_handlers() {
     let handler: extern "C" fn(libc::c_int) = on_signal;
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
@@ -57,9 +48,6 @@ fn install_signal_handlers() {
     }
 }
 
-/// The work a panic does before the process aborts: free the terminal's
-/// inline images and leave the alternate screen. The on-disk cover cache is
-/// deliberately kept: it is pruned on write and makes the next launch fast.
 fn panic_cleanup() {
     let mut out = io::stdout();
     let _ = out.write_all(&kitty_art::emergency_cleanup());
@@ -67,8 +55,6 @@ fn panic_cleanup() {
     ratatui::restore();
 }
 
-/// Restore the terminal when a panic escapes. With `panic = "abort"` no
-/// destructor runs, so the hook is the only place that can put it back.
 fn install_panic_hook() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -87,31 +73,24 @@ fn install_panic_hook() {
                   Run `utui setup` to configure YouTube sign-in."
 )]
 struct Cli {
-    /// Search YouTube and open the results in the TUI.
     #[arg(short, long, conflicts_with = "url")]
     search: Option<String>,
 
-    /// Open a video, playlist, channel, or any yt-dlp URL in the TUI.
     #[arg(short, long)]
     url: Option<String>,
 
-    /// Print JSON instead of launching the TUI. Requires --search or --url.
     #[arg(long)]
     json: bool,
 
-    /// Number of entries to request. Overrides config.toml.
     #[arg(short = 'n', long)]
     limit: Option<usize>,
 
-    /// Browser to read YouTube cookies from, e.g. firefox or chrome.
     #[arg(long)]
     cookies_from_browser: Option<String>,
 
-    /// Ignore the on-disk feed cache for this run.
     #[arg(long)]
     no_cache: bool,
 
-    /// Clear the feed cache before starting.
     #[arg(long)]
     clear_cache: bool,
 
@@ -121,22 +100,16 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Configure YouTube sign-in: scans browsers for sessions, then verifies.
     Setup {
-        /// Configure without prompting, e.g. `utui setup --browser firefox`.
         #[arg(long)]
         browser: Option<String>,
 
-        /// Print the current sign-in status and exit.
         #[arg(long, conflicts_with_all = ["browser", "account_sync"])]
         status: bool,
 
-        /// Skip the live Watch Later verification fetch.
         #[arg(long)]
         no_probe: bool,
 
-        /// Turn account sync on or off (default: keep the current value,
-        /// or ask when running interactively).
         #[arg(long, value_name = "BOOL")]
         account_sync: Option<bool>,
     },
@@ -146,7 +119,6 @@ enum Commands {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let paths = config::Paths::discover()?;
-    // Detect a brand-new install before `Config::load` writes the file.
     let first_run = !paths.config_file().exists();
     let mut config = Config::load(&paths)?;
 
@@ -158,8 +130,6 @@ async fn main() -> Result<()> {
         config.results = limit.clamp(1, 500);
     }
 
-    // `utui setup` configures sign-in in place: no TUI, no feed, and it
-    // takes precedence over the launching flags above.
     if let Some(Commands::Setup {
         browser,
         status,
@@ -258,12 +228,9 @@ async fn run_json(cli: &Cli, config: &Config, paths: &config::Paths) -> Result<(
 async fn run_tui(app: &mut App) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let mut terminal = ratatui::init();
-    // Kitty, WezTerm, Ghostty and Konsole show feed covers as real pictures;
-    // everywhere else the cards keep their quadrant-block art.
     app.enable_kitty_cards();
     install_signal_handlers();
     install_panic_hook();
-    // Fetch the signed-in account name in the background for the header.
     if let Some(browser) = app.config.cookies_browser.clone() {
         let tx = tx.clone();
         tokio::spawn(async move {
@@ -274,41 +241,25 @@ async fn run_tui(app: &mut App) -> Result<()> {
     let mut active_fetch: Option<JoinHandle<()>> = None;
     let mut active_covers: Vec<JoinHandle<()>> = Vec::new();
     let mut active_sync: Option<JoinHandle<()>> = None;
-    // The release check runs at most once a day, including during a long
-    // session; the handle keeps a second request from starting meanwhile.
     let mut active_update: Option<JoinHandle<()>> = None;
 
-    // The loop redraws only when something happened (input, a message, a
-    // state change) or when animated chrome needs a tick. Previously it
-    // repainted unconditionally ~28 times a second, recomputing the whole
-    // feed view for a screen that had not changed.
     let mut dirty = true;
     let mut last_draw = Instant::now();
 
     let result: Result<()> = async {
         loop {
-            // A signal only records the request; breaking here runs the
-            // normal shutdown, which frees the images and the caches.
             if INTERRUPTED.load(Ordering::SeqCst) {
                 break;
             }
-            // While a spinner or toast is on screen, poll briskly so the
-            // animation stays smooth; when nothing moves, sleep between
-            // polls. Key latency is unaffected: a keypress wakes the poll
-            // immediately and is drawn on the very next pass.
             let animating = app.loading
                 || app
                     .toast
                     .as_ref()
                     .is_some_and(|t| t.is_visible(Instant::now()));
-            // Cover fetches should start as soon as a card scrolls in, so poll
-            // briskly while any are queued or in flight.
             let cover_work = app.has_cover_work() || !active_covers.is_empty();
             let poll = if animating || cover_work {
                 Duration::from_millis(35)
             } else {
-                // Short enough that a quit signal is noticed almost at once:
-                // the handler only sets a flag, checked between polls.
                 Duration::from_millis(50)
             };
             if event::poll(poll)? {
@@ -338,9 +289,6 @@ async fn run_tui(app: &mut App) -> Result<()> {
                 active_fetch = Some(tokio::spawn(async move {
                     let id = spec.id;
                     let outcome = yt::fetch_quick(&spec).await;
-                    // The grid paints as soon as yt-dlp returns. View counts
-                    // cost one round trip per video, so they are looked up
-                    // afterwards and sent as a second message.
                     let pending = match &outcome {
                         Ok(data) if spec.wants_view_counts() => yt::missing_view_ids(&data.items),
                         _ => Vec::new(),
@@ -364,8 +312,6 @@ async fn run_tui(app: &mut App) -> Result<()> {
                         let outcome = play_media(&app.config, &videos, audio);
                         terminal = ratatui::init();
                         terminal.clear()?;
-                        // The old alternate screen took its inline images
-                        // with it, so the placer must send them afresh.
                         app.kitty_covers.reset();
                         match outcome {
                             Ok(()) => {
@@ -430,18 +376,12 @@ async fn run_tui(app: &mut App) -> Result<()> {
                         }));
                     }
                 }
-                // Effects may have torn down and rebuilt the terminal
-                // (playing media), so the next frame must be painted.
                 dirty = true;
             }
 
             if app.poll_theme() {
                 dirty = true;
             }
-            // A long-running session still checks for a release once a day.
-            // The handle keeps the short request from being started twice
-            // while it is in flight; the timestamp is recorded when the
-            // result arrives, so failures still wait a full day.
             active_update = active_update.filter(|handle| !handle.is_finished());
             if active_update.is_none() && app.update_check_due(util::now_unix()) {
                 let tx = tx.clone();
@@ -450,8 +390,6 @@ async fn run_tui(app: &mut App) -> Result<()> {
                     let _ = tx.send(Msg::UpdateCheck(found));
                 }));
             }
-            // Fill the feed's cards a few at a time. Old handles are dropped
-            // as they finish, so a scroll never accumulates tasks.
             active_covers.retain(|handle| !handle.is_finished());
             while active_covers.len() < COVER_FETCH_CONCURRENCY {
                 let Some(request) = app.take_cover_request() else {
@@ -474,8 +412,6 @@ async fn run_tui(app: &mut App) -> Result<()> {
                 }));
             }
 
-            // Redraw when something changed; while idle, at most once a
-            // second so relative timestamps in the status line stay fresh.
             let animating = app.loading
                 || app
                     .toast
@@ -488,17 +424,12 @@ async fn run_tui(app: &mut App) -> Result<()> {
             };
             if dirty || last_draw.elapsed() >= tick {
                 terminal.draw(|frame| ui::draw(frame, app, Instant::now()))?;
-                // Feed covers travel as escape bytes after the frame: the
-                // picture floats above the cells ratatui keeps drawing. A
-                // steady screen queues nothing at all.
                 if !app.kitty_covers.output().is_empty() {
                     let mut out = io::stdout();
                     out.write_all(app.kitty_covers.output())?;
                     out.flush()?;
                     let queued = app.kitty_covers.output();
                     queued.clear();
-                    // A new cover is a few hundred KB; do not keep that much
-                    // buffer around between frames.
                     queued.shrink_to(16 * 1024);
                 }
                 dirty = false;
@@ -513,8 +444,6 @@ async fn run_tui(app: &mut App) -> Result<()> {
     }
     .await;
 
-    // Delete the inline images this run sent before leaving the alternate
-    // screen, where they live. Other programs' images are left alone.
     if app.kitty_covers.ever_sent() {
         let covers = app.kitty_covers.cleanup();
         if !covers.is_empty() {
@@ -540,9 +469,6 @@ fn suspend_tui() {
     ratatui::restore();
 }
 
-/// The full argument list for one player run. A single video pins its title
-/// with `--force-media-title`; a queue hands mpv every URL after `--` so it
-/// plays them back to back in order.
 fn player_args(config: &Config, videos: &[yt::Video], audio: bool) -> Vec<String> {
     let base = if audio {
         &config.audio_args
@@ -580,9 +506,6 @@ fn play_media(config: &Config, videos: &[yt::Video], audio: bool) -> Result<()> 
     Ok(())
 }
 
-/// The yt-dlp selector for a video download: the quality picker's
-/// `height<=` cap (closest stream at or below it), or the default best
-/// when no height was picked.
 fn video_format(height: Option<u32>) -> String {
     match height {
         Some(height) => format!("bv*[height<={height}]+ba/b[height<={height}]"),
@@ -590,13 +513,6 @@ fn video_format(height: Option<u32>) -> String {
     }
 }
 
-/// Download one video, preferring no browser cookies.
-///
-/// A signed-in YouTube session can make yt-dlp receive SABR-only streams it
-/// cannot download ("Requested format is not available"), while the
-/// anonymous client still exposes every format. Cookies are only retried
-/// when the anonymous attempt fails, which is when they can actually help
-/// (age-gated or members-only videos).
 async fn download_media(
     config: &Config,
     video: &yt::Video,
@@ -745,7 +661,6 @@ mod tests {
 
         panic_cleanup();
 
-        // A crash must not throw away the next launch's covers.
         assert!(paths.thumbnail_file("a").exists());
         assert!(paths.kitty_thumbnail_file("a").exists());
         let _ = std::fs::remove_dir_all(&root);
@@ -777,8 +692,6 @@ mod tests {
     fn a_single_video_pins_its_title() {
         let config = Config::default();
         let args = player_args(&config, &[video("a")], false);
-        // The config's own args come first, untouched, then the pinned
-        // title, then everything after `--` is a URL for mpv.
         let separator = args.iter().position(|arg| arg == "--").unwrap();
         assert_eq!(args[separator - 1], "--force-media-title=Title a");
         assert_eq!(&args[separator..], ["--", "https://youtu.be/a"]);
@@ -788,8 +701,6 @@ mod tests {
     fn a_queue_hands_mpv_every_url_in_order() {
         let config = Config::default();
         let args = player_args(&config, &[video("a"), video("b"), video("c")], false);
-        // No forced title when several videos are queued: mpv titles each
-        // entry itself.
         assert!(!args
             .iter()
             .any(|arg| arg.starts_with("--force-media-title")));

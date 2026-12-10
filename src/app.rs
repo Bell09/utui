@@ -15,20 +15,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 const TOAST_LIFETIME: Duration = Duration::from_secs(5);
 
-/// How many feeds the `b` back stack keeps. Browsing can walk through dozens
-/// of pages; retaining the most recent handful is enough to step back without
-/// pinning every visited page's metadata in memory.
 const MAX_FEED_STACK: usize = 16;
 
-/// Feed cards keep their covers in a bounded cache: far more than one feed's
-/// page, so scrolling and paging reuse pictures, but never unbounded. Kitty
-/// covers are a few hundred kilobytes each, so the byte budget bites long
-/// before the entry cap.
 const MAX_COVERS: usize = 180;
 const MAX_COVER_BYTES: usize = 24 * 1024 * 1024;
 
-/// At most this many cover requests wait for the downloader. Visible cards
-/// refill the queue as they scroll into view.
 const MAX_PENDING_COVERS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +36,6 @@ pub enum FeedKind {
     Playlist,
     Saved,
     History,
-    /// The play queue: a local list of everything queued with X/Z.
     Queue,
 }
 
@@ -98,8 +88,6 @@ pub enum ToastKind {
 }
 
 impl ToastKind {
-    /// Errors stay up longer: they usually name something the user has to
-    /// read and act on, while confirmations can fade quickly.
     fn lifetime(self) -> Duration {
         match self {
             Self::Error => TOAST_LIFETIME * 2,
@@ -274,12 +262,9 @@ pub enum Overlay {
         index: usize,
     },
     Help,
-    /// A newer GitHub release exists. `U` opens its page; Esc dismisses.
     Update(Update),
 }
 
-/// The `d` quality picker. Each entry is (label, yt-dlp `height<=` cap);
-/// a cap of 0 means no cap, i.e. the best format.
 pub const QUALITIES: &[(&str, u32)] = &[
     ("best", 0),
     ("2160p", 2160),
@@ -294,8 +279,6 @@ pub const QUALITIES: &[(&str, u32)] = &[
 
 #[derive(Debug)]
 pub enum Effect {
-    /// Hand one video — or a whole queue tail — to the player as a single
-    /// mpv invocation; multiple URLs play back to back as one playlist.
     Play {
         videos: Vec<Video>,
         audio: bool,
@@ -304,7 +287,6 @@ pub enum Effect {
         job_id: u64,
         video: Video,
         audio: bool,
-        /// yt-dlp `height<=` cap from the quality picker (None = best).
         height: Option<u32>,
     },
     Copy(String),
@@ -321,7 +303,6 @@ pub enum Msg {
         id: u64,
         result: Result<FeedData, String>,
     },
-    /// View counts that finished loading after the feed was already shown.
     Views(Vec<(String, u64)>),
     DownloadProgress {
         id: u64,
@@ -342,10 +323,7 @@ pub enum Msg {
         ok: bool,
         message: String,
     },
-    /// Signed-in account name for the header (fetched in the background).
     AccountName(Option<String>),
-    /// Result of the daily GitHub release check; `None` on any failure or
-    /// when the running build is already current.
     UpdateCheck(Option<Update>),
 }
 
@@ -371,8 +349,6 @@ pub struct HomeItem {
     pub key: &'static str,
     pub title: &'static str,
     pub action: HomeAction,
-    /// Not shown in the horizontal menu bar, still reachable by its key
-    /// (and by last-feed restore).
     pub hidden: bool,
 }
 
@@ -381,9 +357,6 @@ pub fn visible_home_items() -> impl Iterator<Item = &'static HomeItem> {
 }
 
 pub const HOME_ITEMS: &[HomeItem] = &[
-    // The YouTube home page itself — the personalized feeds view.
-    // Cookie-gated like Watch Later and Liked: YouTube serves logged-out
-    // visitors an empty home page, so it syncs through cookies_browser.
     HomeItem {
         key: "f",
         title: "Feeds",
@@ -426,8 +399,6 @@ pub const HOME_ITEMS: &[HomeItem] = &[
         action: HomeAction::History,
         hidden: false,
     },
-    // Cookie-path subscriptions stay a shortcut (`u`) and are restorable,
-    // but are not part of the horizontal menu bar.
     HomeItem {
         key: "u",
         title: "Subscriptions",
@@ -456,17 +427,10 @@ pub struct App {
     pub toast: Option<Toast>,
     pub quit: bool,
     pub last_search: Option<String>,
-    /// Home-menu key of the feed currently loading, for last-feed memory.
     home_origin: Option<&'static str>,
     pub covers: CoverCache,
-    /// Whether feed covers are drawn as real terminal images (Kitty graphics
-    /// protocol). Off until `run_tui` asks, so tests never depend on the
-    /// ambient terminal.
     pub kitty_art: bool,
-    /// Tracks which cover images the terminal holds and where they are shown.
     pub kitty_covers: crate::kitty_art::CoverPlacer,
-    /// Cards per row in the feed grid, updated by the renderer each frame so
-    /// vertical movement can step a whole row.
     pub grid_columns: usize,
     fetch_id: u64,
     download_id: u64,
@@ -474,36 +438,19 @@ pub struct App {
     pending_effect: Option<Effect>,
     pending_covers: VecDeque<CoverRequest>,
     started: Instant,
-    /// Wallpaper-tool palette (pywal / wallust / matugen), reloaded live by
-    /// `poll_theme` when the tool rewrites its colours.
     pub theme: Theme,
-    /// The palette file the theme came from, plus the mtime we last read —
-    /// together these let `poll_theme` notice a wallpaper change with a
-    /// single `stat()` in the steady state.
     theme_src: Option<PathBuf>,
     theme_mtime: Option<SystemTime>,
     theme_poll_at: Instant,
-    /// Signed-in account name, fetched in the background for the header.
     pub account_name: Option<String>,
-    /// A release notice waiting to be shown. It waits for any open overlay
-    /// (a search prompt, the help panel) to close instead of stealing it.
     available_update: Option<Update>,
-    /// When the theme watcher last looked beyond the file it follows for a
-    /// *different*, newer palette file.
     theme_scan_at: Instant,
-    /// 1-based page window into the current feed (yt-x style paging: each
-    /// page re-queries the same list with a shifted --playlist-start window).
     pub feed_page: usize,
-    /// Set when the last fetch came back short of a full page — there is
-    /// nothing beyond `feed_page`.
     pub feed_last_page: bool,
 }
 
 impl App {
     pub fn new(paths: Paths, config: Config, store: Store) -> Self {
-        // The detected palette, plus the file it came from and that file's
-        // mtime — together these let `poll_theme` notice a wallpaper change
-        // and repaint without re-reading the palette every tick.
         let (theme, theme_src) = match Theme::load_with_source() {
             Some((theme, path)) => (theme, Some(path)),
             None => (Theme::default(), None),
@@ -557,8 +504,6 @@ impl App {
         self.pending_fetch.take()
     }
 
-    /// Reopen the feed that was on screen when the last run ended, so Utui
-    /// always starts inside a feed instead of on the home menu.
     pub fn restore_last_feed(&mut self) {
         let Some(last) = self.store.last_feed.clone() else {
             return;
@@ -580,7 +525,6 @@ impl App {
         }
     }
 
-    /// Persists the last-viewed feed so the next launch reopens it.
     fn remember_last_feed(&mut self) {
         let remembered = if let Some(key) = self.home_origin {
             RememberedFeed {
@@ -612,16 +556,10 @@ impl App {
         self.pending_effect.take()
     }
 
-    /// Put the cache in charge of the terminal's inline images when it speaks
-    /// the Kitty graphics protocol. Detection lives in `kitty_art` so the
-    /// event loop (and tests) can stay environment-independent.
     pub fn enable_kitty_cards(&mut self) {
         self.kitty_art = crate::kitty_art::cards_enabled();
     }
 
-    /// Ask for a cover for the card at `index`, unless it is already queued,
-    /// loading, failed, or cached. Idempotent, so the UI can call it for every
-    /// visible card on each frame.
     pub fn ensure_cover(&mut self, index: usize) {
         let Some(video) = self.feed.items.get(index) else {
             return;
@@ -647,13 +585,10 @@ impl App {
         });
     }
 
-    /// Hand the next cover fetch to the runtime.
     pub fn take_cover_request(&mut self) -> Option<CoverRequest> {
         self.pending_covers.pop_front()
     }
 
-    /// Whether cover fetches are still queued, so the event loop can poll
-    /// briskly until the visible cards are filled in.
     pub fn has_cover_work(&self) -> bool {
         !self.pending_covers.is_empty()
     }
@@ -754,8 +689,6 @@ impl App {
         Ok(())
     }
 
-    /// True when search-prompt input should be treated as a URL instead of a
-    /// query: explicit schemes, `ytsearch:`, or a single token containing a dot.
     pub fn looks_like_url(input: &str) -> bool {
         let lower = input.to_lowercase();
         if lower.starts_with("http://")
@@ -775,13 +708,9 @@ impl App {
     }
 
     fn open_home_entry(&mut self, item: &'static HomeItem) {
-        // Highlight the bar entry whose feed is being opened, so the bar reads
-        // as "where you are". Hidden items (f) are not part of the bar.
         if let Some(index) = visible_home_items().position(|other| other.key == item.key) {
             self.home_index = index;
         }
-        // Feed jumps land on Home (the bar lives there). From Browse the feed
-        // you were on is pushed so `b` can return to it.
         if self.view == View::Browse {
             self.push_feed();
         }
@@ -811,7 +740,6 @@ impl App {
         }
     }
 
-    /// Open a home entry by its key letter, so shortcuts never depend on list order.
     fn open_home_item_by_key(&mut self, key: &str) {
         if let Some(item) = HOME_ITEMS.iter().find(|item| item.key == key) {
             self.open_home_entry(item);
@@ -867,8 +795,6 @@ impl App {
         self.finish_local_feed();
     }
 
-    /// The play queue as a local list, in the order mpv will play the videos
-    /// back to back. `push` remembers the feed you came from so `b` steps out.
     pub fn show_queue(&mut self, push: bool) {
         if push && self.feed.kind != FeedKind::Queue {
             self.push_feed();
@@ -891,7 +817,6 @@ impl App {
         self.finish_local_feed();
     }
 
-    /// `z`: open the play queue page, remembering the feed you were on.
     pub fn open_queue(&mut self) {
         if self.feed.kind == FeedKind::Queue {
             return;
@@ -899,7 +824,6 @@ impl App {
         self.show_queue(true);
     }
 
-    /// Keep the open queue page in step with the store after an edit.
     fn sync_queue_feed(&mut self) {
         if self.feed.kind != FeedKind::Queue {
             return;
@@ -920,8 +844,6 @@ impl App {
         }
     }
 
-    /// `X`: queue the highlighted video to play next (mpv's playlist front).
-    /// On the queue page it promotes the selected row instead.
     pub fn queue_selected_next(&mut self) {
         if self.feed.kind == FeedKind::Queue {
             self.queue_promote_selected();
@@ -936,8 +858,6 @@ impl App {
         self.toast_success(format!("Playing next: {}", video.title));
     }
 
-    /// `Z`: append the highlighted video to the end of the queue. On the
-    /// queue page it moves the selected row to the end instead.
     pub fn queue_selected_append(&mut self) {
         if self.feed.kind == FeedKind::Queue {
             self.queue_demote_selected();
@@ -952,7 +872,6 @@ impl App {
         self.toast_success(format!("Added to the end of the queue: {}", video.title));
     }
 
-    /// On the queue page, `X` moves the selected row to the front.
     fn queue_promote_selected(&mut self) {
         let Some(index) = self.table_state.selected() else {
             return;
@@ -968,7 +887,6 @@ impl App {
         self.toast_info("Moved to the front of the queue");
     }
 
-    /// On the queue page, `Z` moves the selected row to the end.
     fn queue_demote_selected(&mut self) {
         let Some(index) = self.table_state.selected() else {
             return;
@@ -985,7 +903,6 @@ impl App {
         self.toast_info("Moved to the end of the queue");
     }
 
-    /// `J`/`K` on the queue page: move the selected video down/up.
     pub fn queue_move_selected(&mut self, down: bool) {
         let Some(index) = self.table_state.selected() else {
             return;
@@ -1005,7 +922,6 @@ impl App {
         self.table_state.select(Some(other));
     }
 
-    /// `d` on the queue page: drop the selected video.
     pub fn queue_remove_selected(&mut self) {
         let Some(index) = self.table_state.selected() else {
             return;
@@ -1019,8 +935,6 @@ impl App {
         self.toast_info(format!("Removed from the queue: {}", removed.title));
     }
 
-    /// Enter/Space on the queue page: hand mpv the queue from the selected
-    /// video on — the whole playlist goes over in one invocation.
     fn play_selected_queue(&mut self, audio: bool) {
         let Some(start) = self.table_state.selected() else {
             return;
@@ -1029,7 +943,6 @@ impl App {
         if videos.is_empty() {
             return;
         }
-        // History records only the video playback actually starts with.
         if let Some(first) = videos.first() {
             self.record_watch(first);
         }
@@ -1040,24 +953,18 @@ impl App {
         self.fetch_id = self.fetch_id.wrapping_add(1);
         self.pending_fetch = None;
         self.loading = false;
-        // Local lists hold everything at once; a queue opened over a paged
-        // feed must not inherit its window.
         self.feed_page = 1;
         self.feed_last_page = false;
-        // Keep the caller's view: the bar opens these feeds in place on Home,
-        // while a refresh from Browse should stay in Browse.
         self.overlay = None;
         self.reset_selection();
         match self.feed.kind {
             FeedKind::Saved => self.remember_home_feed("S"),
             FeedKind::History => self.remember_home_feed("H"),
-            // The queue is not a launch feed; `z` reopens it in one key.
             FeedKind::Queue => {}
             _ => self.remember_last_feed(),
         }
     }
 
-    /// Local collection feeds are remembered by their home-menu shortcut key.
     fn remember_home_feed(&mut self, key: &'static str) {
         self.store.last_feed = Some(RememberedFeed {
             home_key: Some(key.to_string()),
@@ -1115,8 +1022,6 @@ impl App {
         self.fetch_id = self.fetch_id.wrapping_add(1);
         let id = self.fetch_id;
         self.loading = true;
-        // Every navigation starts on the first page; paging and refresh keep
-        // the page they are on through `refetch_page`.
         self.feed_page = 1;
         self.feed_last_page = false;
         self.loading_label = match kind {
@@ -1182,18 +1087,7 @@ impl App {
         self.handle_list_key(key);
     }
 
-    /// One key map for both list views (Home and Browse), aligned with the
-    /// ytmtui bindings: Enter/Space play, `d` picks a quality to download.
-    /// The home bar's letters jump to the feeds on the Home view; Browse
-    /// keeps the w/l/s toggles and h as vim-left, and `n`/`p` page through
-    /// the remote list in either view. The play queue adds `z`/`X`/`Z` everywhere and
-    /// J/K/d/Enter on the queue page itself.
     fn handle_list_key(&mut self, key: KeyEvent) {
-        // The home bar owns its lowercase letters on the Home view, where
-        // the bar is drawn: f Feeds · w Watch Later · l Liked videos ·
-        // s Saved videos · h History (`u` reaches the hidden Subscriptions).
-        // Uppercase W / L / S fall through to the toggles and save the
-        // highlighted video; Browse keeps w/l/s toggles and h as vim-left.
         if self.view == View::Home {
             if let KeyCode::Char(letter) = key.code {
                 match letter {
@@ -1205,9 +1099,6 @@ impl App {
                 }
             }
         }
-        // Page navigation: n/N next, p/P back — the keyboard twin of yt-x's
-        // Next/Previous. Feeds are shown on both views (the Home bar sits on
-        // top of the list), so paging works in either one.
         match key.code {
             KeyCode::Char('n' | 'N') => {
                 self.page_feed(true);
@@ -1219,9 +1110,6 @@ impl App {
             }
             _ => {}
         }
-        // The queue page owns a few extra keys: J/K reorder the rows, `d`
-        // removes one (ytmtui parity), and Enter/Space play the queue from
-        // the highlighted video rather than a single one.
         if self.feed.kind == FeedKind::Queue {
             match key.code {
                 KeyCode::Char('J') => return self.queue_move_selected(true),
@@ -1233,8 +1121,6 @@ impl App {
             }
         }
         match key.code {
-            // Row movement: arrows, j/k/h, g/G and PageUp/PageDown.
-            // n/p page through the feed (handled above).
             KeyCode::Up | KeyCode::Char('k') => self.move_selection_grid(0, -1),
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => self.move_selection_grid(0, 1),
             KeyCode::Left | KeyCode::Char('h') => self.move_selection_grid(-1, 0),
@@ -1244,8 +1130,6 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => self.select_first(),
             KeyCode::End | KeyCode::Char('G') => self.select_last(),
 
-            // Play, ytmtui style: Enter or Space. At the last item of the
-            // page, Enter moves to the next page instead (youtube-tui style).
             KeyCode::Enter => {
                 let is_last = self
                     .table_state
@@ -1261,30 +1145,21 @@ impl App {
             }
             KeyCode::Char(' ') => self.play_selected(false),
 
-            // Feed jumps on Browse: f/F and uppercase H keep working, plus
-            // `u` for the hidden Subscriptions. w/l/s stay toggles here;
-            // uppercase S is the save toggle, not a jump.
             KeyCode::Char(letter @ ('f' | 'F' | 'H' | 'u' | 'U')) => {
                 let key = letter.to_ascii_lowercase().to_string();
                 self.open_home_item_by_key(&key)
             }
 
-            // Library toggles on the highlighted video: W Watch Later (press
-            // again to unsave), L like/unlike, S save/unsave (a is an alias;
-            // lowercase w/l/s match the old keys).
             KeyCode::Char('w' | 'W') => self.toggle_watch_later_selected(),
             KeyCode::Char('l' | 'L') => self.toggle_like_selected(),
             KeyCode::Char('a' | 's' | 'S') => self.toggle_selected_saved(),
             KeyCode::Char('r') => self.remove_selected_saved(),
 
-            // The rest of the video actions.
             KeyCode::Char('A') => self.play_selected(true),
             KeyCode::Char('d') => self.open_quality(),
             KeyCode::Char('D') => self.download_selected(true, None),
             KeyCode::Char('R') => self.refresh(),
 
-            // The play queue, ytmtui style: z opens the queue page, X queues
-            // the video to play next, Z appends it at the end.
             KeyCode::Char('z') => self.open_queue(),
             KeyCode::Char('X') => self.queue_selected_next(),
             KeyCode::Char('Z') => self.queue_selected_append(),
@@ -1293,8 +1168,6 @@ impl App {
             KeyCode::Char('y') => self.copy_selected_url(),
             KeyCode::Char('o') => self.open_selected_browser(),
 
-            // Back only where there is somewhere to go back to; Esc cancels a
-            // running fetch first, then steps back.
             KeyCode::Char('b') if self.can_go_back() => self.back(),
             KeyCode::Esc => {
                 if self.loading {
@@ -1362,8 +1235,6 @@ impl App {
             },
             Overlay::Update(update) => match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {}
-                // The popup only ever *points* at the release page; it never
-                // downloads or replaces the binary.
                 KeyCode::Char('U') | KeyCode::Enter => {
                     self.pending_effect = Some(Effect::OpenUrl(update.url));
                 }
@@ -1383,8 +1254,6 @@ impl App {
         });
     }
 
-    /// `d` and the menu's Download row open the quality picker on the right;
-    /// Enter on a row downloads with that height cap.
     fn open_quality(&mut self) {
         if self.download.is_some() {
             self.toast_error("A download is already running");
@@ -1438,8 +1307,6 @@ impl App {
         }
     }
 
-    /// `r` removes the selected video from Saved (ytmtui's remove key) and
-    /// says so when it is not saved in the first place.
     fn remove_selected_saved(&mut self) {
         let Some(video) = self.selected_video().cloned() else {
             return;
@@ -1454,7 +1321,6 @@ impl App {
         self.toast_info("Removed from saved videos");
     }
 
-    /// Drop a video from the visible Saved feed when it just left the store.
     fn prune_saved_feed(&mut self, video_id: &str) {
         if self.feed.kind != FeedKind::Saved || self.store.is_saved(video_id) {
             return;
@@ -1470,8 +1336,6 @@ impl App {
         }
     }
 
-    /// Like state lives on the account when syncing is on: press `l` to like,
-    /// `l` again to unlike. The local store mirrors the account state.
     fn toggle_like_selected(&mut self) {
         let Some(video) = self.selected_video().cloned() else {
             return;
@@ -1491,7 +1355,6 @@ impl App {
         );
     }
 
-    /// `W` queues the selected video for Watch Later (`W` again removes it).
     fn toggle_watch_later_selected(&mut self) {
         let Some(video) = self.selected_video().cloned() else {
             return;
@@ -1511,7 +1374,6 @@ impl App {
         );
     }
 
-    /// Fallback when account sync is unavailable: queue/like locally and say so.
     fn queue_locally(&mut self, on: bool, added: &str, removed: &str) {
         let reason = if self.config.account_sync {
             "set cookies_browser for account sync"
@@ -1557,8 +1419,6 @@ impl App {
         self.feed.source.contains("list=LL")
     }
 
-    /// Playlist feeds (Watch Later, Liked videos) list entries that rarely
-    /// carry a view count, so the list hides that column for them.
     pub fn feed_hides_view_counts(&self) -> bool {
         self.feed_is_watch_later_page() || self.feed_is_liked_page()
     }
@@ -1602,8 +1462,6 @@ impl App {
         self.pending_effect = Some(Effect::OpenUrl(video.url.clone()));
     }
 
-    /// Move the selection, wrapping like ytmtui's next/previous: down from
-    /// the last row lands on the first, up from the first on the last.
     fn move_selection(&mut self, delta: isize) {
         if self.feed.items.is_empty() {
             self.table_state.select(None);
@@ -1613,18 +1471,13 @@ impl App {
         let current = self.table_state.selected().unwrap_or(0);
         let steps = delta.unsigned_abs() % len;
         let next = if delta < 0 {
-            // Up: wrap backwards so stepping past the top lands at the end.
             (current + len - steps) % len
         } else {
-            // Down: wrap forwards so stepping past the end lands at the top.
             (current + steps) % len
         };
         self.table_state.select(Some(next));
     }
 
-    /// Move the selection one card sideways (`dx`) or one grid row (`dy`).
-    /// The row width comes from the last drawn frame. With a single column
-    /// this is plain list movement, wrapping at both ends as before.
     fn move_selection_grid(&mut self, dx: isize, dy: isize) {
         let len = self.feed.items.len();
         if len == 0 {
@@ -1639,8 +1492,6 @@ impl App {
         let current = self.table_state.selected().unwrap_or(0).min(len - 1);
         let row = current / columns;
         let column = current % columns;
-        // Vertical movement clamps at the ends: wrapping to the opposite
-        // edge of a grid is disorienting, unlike stepping through a list.
         let target_row = (row as isize + dy).max(0) as usize;
         let next = (target_row * columns + column).min(len - 1);
         self.table_state.select(Some(next));
@@ -1676,9 +1527,6 @@ impl App {
         self.table_state.select(Some(selected));
     }
 
-    /// Re-query the current feed at a given page window without touching the
-    /// back stack — the yt-x "Next/Previous" model: same list, shifted
-    /// `--playlist-start/--playlist-end` window.
     fn refetch_page(&mut self, page: usize, bypass_cache: bool) {
         let url = self.feed.source.clone();
         let title = self.feed.title.clone();
@@ -1724,9 +1572,6 @@ impl App {
         self.pending_fetch = Some(spec);
     }
 
-    /// Move one page through the current remote list: `n` forward, `p` back —
-    /// the keyboard twin of yt-x's Next/Previous menu entries. Local lists
-    /// (Saved, History, Queue) hold everything at once and never page.
     pub fn page_feed(&mut self, forward: bool) {
         if self.loading || self.feed.source.is_empty() {
             return;
@@ -1773,14 +1618,11 @@ impl App {
                 if self.feed.source.is_empty() {
                     return;
                 }
-                // Refresh keeps the page you are on.
                 self.refetch_page(self.feed_page, true);
             }
         }
     }
 
-    /// Remember the current feed for `b`, dropping the oldest page once the
-    /// stack is full so a long browsing session cannot grow without bound.
     fn push_feed(&mut self) {
         if self.feed.items.is_empty() {
             return;
@@ -1795,8 +1637,6 @@ impl App {
         self.cancel_pending_fetch();
         if let Some(feed) = self.stack.pop() {
             self.feed = feed;
-            // Keep the current view: popping from Home returns to Home with
-            // the bar intact; popping from Browse stays in Browse.
             self.overlay = None;
             self.reset_selection();
         } else {
@@ -1837,8 +1677,6 @@ impl App {
                                 String::new()
                             }
                         );
-                        // A short page means the list ends here: `N` stops
-                        // offering another one.
                         self.feed_last_page =
                             self.feed_page > 1 && data.items.len() < self.config.results;
                         self.feed.notice = if data.items.is_empty() {
@@ -1881,8 +1719,6 @@ impl App {
                                 .insert_cover(id, Cover::Kitty(KittyCover { png, id: cover_id }))
                         }
                     };
-                    // Terminal memory follows the cache's bound: free every
-                    // image the cache pushed out.
                     for cover in dropped {
                         self.kitty_covers.forget(cover.id);
                     }
@@ -1911,9 +1747,6 @@ impl App {
                 }
             }
             Msg::AccountName(name) => self.account_name = name,
-            // Results are already on screen; fill in what the background
-            // lookup found. A video that already has a count (a cached feed,
-            // or a second update) is left alone.
             Msg::Views(updates) => {
                 for (id, views) in updates {
                     if let Some(video) = self
@@ -1927,36 +1760,20 @@ impl App {
                 }
             }
             Msg::UpdateCheck(update) => {
-                // Record the attempt whether or not a release was found, so
-                // the next check waits a full day. Errors stay silent.
                 self.note_update_check(now_unix());
                 self.offer_update(update);
             }
         }
     }
 
-    /// Notice wallpaper-tool palette changes while the TUI runs. Throttled to
-    /// one `stat()` per second so a stable palette costs nothing. If a writer
-    /// is truncating the newest file, it is skipped until the write lands and
-    /// the current colours stay on screen.
-    /// Watch the followed palette file for edits. Returns true when the
-    /// colours actually changed, so the main loop can redraw exactly then
-    /// instead of repainting every frame.
     pub fn poll_theme(&mut self) -> bool {
         const POLL_INTERVAL: Duration = Duration::from_secs(1);
-        /// Looking for a *different* palette file means stat-ing every
-        /// candidate; the followed file alone is one stat. Scan the rest
-        /// occasionally, not on every tick.
         const SCAN_INTERVAL: Duration = Duration::from_secs(10);
         if self.theme_poll_at.elapsed() < POLL_INTERVAL {
             return false;
         }
         self.theme_poll_at = Instant::now();
 
-        // Fast path: the palette we follow still exists with the same mtime.
-        // Wallpaper tools normally rewrite that same file, so one stat is
-        // enough to know nothing changed; a full scan is only needed now and
-        // then (or immediately if the file disappears).
         if let Some(src) = &self.theme_src {
             if let Ok(meta) = std::fs::metadata(src) {
                 let mtime = meta.modified().ok();
@@ -1969,7 +1786,6 @@ impl App {
         }
         self.theme_scan_at = Instant::now();
 
-        // No theming tool at all: fall back to the terminal's own colours.
         let Some(latest) = Theme::latest_file() else {
             if self.theme_src.is_some() {
                 self.theme_src = None;
@@ -1981,10 +1797,6 @@ impl App {
             return false;
         };
 
-        // Steady state: the file we already follow is still the newest. If
-        // its mtime has not moved there is nothing else to inspect, and if it
-        // is mid-write we keep the last good theme instead of falling back to
-        // an older wallpaper palette.
         if self.theme_src.as_ref() == Some(&latest) {
             let Ok(meta) = std::fs::metadata(&latest) else {
                 return false;
@@ -2003,8 +1815,6 @@ impl App {
         }
 
         let Some(path) = Theme::source_file() else {
-            // A palette exists but none parses yet: a writer is probably
-            // mid-update. Keep the last good theme unless its file is gone.
             if self.theme_src.as_ref().is_some_and(|src| !src.exists()) {
                 self.theme_src = None;
                 self.theme_mtime = None;
@@ -2015,8 +1825,6 @@ impl App {
             return false;
         };
 
-        // If we can't stat it, leave the watched state alone and try again
-        // next second rather than latching on a missing mtime.
         let Ok(meta) = std::fs::metadata(&path) else {
             return false;
         };
@@ -2024,8 +1832,6 @@ impl App {
         if self.theme_src.as_ref() == Some(&path) && self.theme_mtime == mtime {
             return false;
         }
-        // Only latch the path/mtime once the palette parsed. A failed read
-        // means the writer is still going; the next poll retries.
         let mut changed = false;
         if let Some(theme) = Theme::reload_from(&path) {
             changed = self.theme != theme;
@@ -2036,9 +1842,6 @@ impl App {
         changed
     }
 
-    /// Applies one completed sync action to the local mirror: keep the state on
-    /// success, roll it back on failure, and refresh account pages that list
-    /// the thing we just changed on the server.
     fn finish_sync(
         &mut self,
         video_id: &str,
@@ -2084,7 +1887,6 @@ impl App {
         }
     }
 
-    /// Re-fetch the account page whose membership just changed on the server.
     fn refresh_after_sync(&mut self, video_id: &str) {
         let page_changed = (self.feed_is_watch_later_page() || self.feed_is_liked_page())
             && self.feed.items.iter().any(|item| item.id == video_id);
@@ -2117,9 +1919,6 @@ impl App {
         self.set_toast(message, ToastKind::Info);
     }
 
-    /// First launch: explain where the keys and the cookie setup are. Shown
-    /// on the empty feed itself so it is not squeezed into the short status
-    /// line, or as a toast when a remembered feed is already on screen.
     pub fn welcome_hint(&mut self) {
         let message = "Welcome to Utui — press ? for keys · run `utui setup` for YouTube sign-in";
         if self.feed.items.is_empty() && self.overlay.is_none() {
@@ -2149,8 +1948,6 @@ impl App {
         self.overlay = Some(Overlay::Search(TextInput::default()));
     }
 
-    /// Whether the daily GitHub release check should run now: enabled in the
-    /// config and not checked within the last 24 hours.
     pub fn update_check_due(&self, now: i64) -> bool {
         self.config.update_check
             && self
@@ -2159,15 +1956,11 @@ impl App {
                 .is_none_or(|last| now.saturating_sub(last) >= update::CHECK_INTERVAL_SECS)
     }
 
-    /// Record the attempt (successful or not) so a machine that is offline
-    /// checks once a day instead of on every launch.
     pub fn note_update_check(&mut self, now: i64) {
         self.store.last_update_check = Some(now);
         let _ = self.persist();
     }
 
-    /// Offer a newer release, unless the user is in the middle of an overlay;
-    /// in that case it waits and appears when that overlay closes.
     pub fn offer_update(&mut self, update: Option<Update>) {
         if let Some(update) = update {
             self.available_update = Some(update);
@@ -2291,7 +2084,6 @@ mod tests {
         app.config.cookies_browser = Some("firefox".into());
         app.feed = watch_later_feed();
 
-        // N queues the next window without pushing the back stack.
         app.page_feed(true);
         assert_eq!(app.feed_page, 2);
         let spec = app.pending_fetch.take().expect("page-2 fetch queued");
@@ -2300,7 +2092,6 @@ mod tests {
         assert!(!spec.bypass_cache);
         assert!(app.stack.is_empty(), "paging must not push history");
 
-        // A full page lands: the marker shows and the next one is offered.
         app.fetch_id = spec.id;
         app.handle_msg(Msg::Feed {
             id: spec.id,
@@ -2320,7 +2111,6 @@ mod tests {
         );
         assert_eq!(app.feed.items.len(), 50);
 
-        // A short page means the end: N queues nothing more.
         app.page_feed(true);
         let spec = app.pending_fetch.take().expect("page-3 fetch queued");
         app.fetch_id = spec.id;
@@ -2338,7 +2128,6 @@ mod tests {
         assert!(app.pending_fetch.is_none(), "no fetch past the last page");
         assert_eq!(app.feed_page, 3);
 
-        // P walks back one window at a time.
         app.page_feed(false);
         assert_eq!(app.feed_page, 2);
         let spec = app.pending_fetch.take().expect("back-page fetch queued");
@@ -2347,7 +2136,6 @@ mod tests {
 
     #[test]
     fn n_key_pages_forward_and_p_key_back() {
-        // The feed list is shown on both views: Home keeps its bar above it.
         for view in [View::Home, View::Browse] {
             let mut app = app();
             app.config.cookies_browser = Some("firefox".into());
@@ -2385,13 +2173,11 @@ mod tests {
         assert_eq!(app.feed_page, 1, "Saved holds everything at once");
         assert!(app.pending_fetch.is_none());
 
-        // P on the first page is a no-op too.
         app.feed = watch_later_feed();
         app.page_feed(false);
         assert_eq!(app.feed_page, 1);
         assert!(app.pending_fetch.is_none());
 
-        // Refresh keeps the page it was asked on.
         app.feed_page = 3;
         app.refresh();
         let spec = app.pending_fetch.take().expect("refresh queues a fetch");
@@ -2414,7 +2200,6 @@ mod tests {
             format!("feed {}", MAX_FEED_STACK + 4)
         );
 
-        // An empty feed never takes a slot.
         app.stack.clear();
         app.feed.items.clear();
         app.push_feed();
@@ -2462,7 +2247,6 @@ mod tests {
             "Z appends at the end"
         );
 
-        // The queue survives a refresh of the feed and can be re-queued.
         app.handle_key(key(KeyCode::Char('X')));
         assert_eq!(app.store.queue.len(), 3, "duplicates are allowed");
         assert_eq!(app.store.queue[0].id, "v2");
@@ -2484,7 +2268,6 @@ mod tests {
             "the feed you came from stays on the back stack"
         );
 
-        // b returns to the feed you opened the queue from.
         app.handle_key(key(KeyCode::Char('b')));
         assert_eq!(app.feed.kind, FeedKind::Search);
         assert!(app.stack.is_empty());
@@ -2518,25 +2301,20 @@ mod tests {
         app.feed = search_feed();
         app.table_state.select(Some(0));
 
-        // w still toggles Watch Later on a Browse list, not a feed jump.
         app.handle_key(key(KeyCode::Char('w')));
         assert!(app.store.is_watch_later("v0"));
 
-        // S saves the highlighted video (it no longer jumps to the feed).
         app.handle_key(key(KeyCode::Char('S')));
         assert!(app.store.saved.iter().any(|video| video.id == "v0"));
         assert_eq!(app.feed.kind, FeedKind::Search, "S must not navigate away");
 
-        // W toggles the watch-later flag back off.
         app.handle_key(key(KeyCode::Char('W')));
         assert!(!app.store.is_watch_later("v0"));
 
-        // The number keys are gone: digits do nothing.
         let source = app.feed.source.clone();
         app.handle_key(key(KeyCode::Char('3')));
         assert_eq!(app.feed.source, source);
 
-        // Uppercase H still jumps to History.
         app.handle_key(key(KeyCode::Char('H')));
         assert_eq!(app.feed.source, "utui://history");
     }
@@ -2547,14 +2325,12 @@ mod tests {
         app.feed = search_feed();
         app.table_state.select(Some(0));
 
-        // Uppercase W / S act on the highlighted video even on Home.
         app.handle_key(key(KeyCode::Char('W')));
         assert!(app.store.is_watch_later("v0"));
 
         app.handle_key(key(KeyCode::Char('S')));
         assert!(app.store.saved.iter().any(|video| video.id == "v0"));
 
-        // Lowercase letters still jump to their feeds.
         app.handle_key(key(KeyCode::Char('s')));
         assert_eq!(app.feed.source, "utui://saved");
     }
@@ -2566,7 +2342,6 @@ mod tests {
         app.open_queue();
         app.table_state.select(Some(0));
 
-        // J/K move the selected row down and up, persisting the order.
         app.handle_key(key(KeyCode::Char('J')));
         assert_eq!(
             app.store
@@ -2584,7 +2359,6 @@ mod tests {
         app.handle_key(key(KeyCode::Char('K')));
         assert_eq!(app.store.queue[0].id, "v0");
 
-        // d removes the selected row.
         app.handle_key(key(KeyCode::Char('d')));
         assert_eq!(
             app.store
@@ -2597,11 +2371,8 @@ mod tests {
         );
         assert_eq!(app.table_state.selected(), Some(0));
 
-        // Enter plays the queue from the highlighted row to the end.
         app.handle_key(key(KeyCode::Char('J')));
         assert_eq!(app.table_state.selected(), Some(1));
-        // J swapped v2 to the front, so row 1 now holds v1 — Enter plays
-        // from there on.
         app.handle_key(key(KeyCode::Enter));
         match app.take_effect() {
             Some(Effect::Play { videos, audio }) => {
@@ -2618,7 +2389,6 @@ mod tests {
             other => panic!("expected a play effect, got {other:?}"),
         }
 
-        // A on the queue page plays the tail as audio.
         app.table_state.select(Some(0));
         app.handle_key(key(KeyCode::Char('A')));
         match app.take_effect() {
@@ -2638,17 +2408,14 @@ mod tests {
         app.feed_last_page = true;
         app.store.queue = videos(2);
 
-        // Opening the queue over a paged feed starts back at page 1.
         app.open_queue();
         assert_eq!(app.feed_page, 1, "the queue never inherits a page window");
         assert!(!app.feed_last_page);
 
-        // N/P stay quiet on the queue page.
         app.page_feed(true);
         assert_eq!(app.feed_page, 1);
         assert!(app.pending_fetch.is_none());
 
-        // The queue is not remembered as the launch feed.
         app.handle_key(key(KeyCode::Char('b')));
         app.store.last_feed = None;
         app.open_queue();
@@ -2661,33 +2428,27 @@ mod tests {
     #[test]
     fn moving_selection_wraps_around_both_ends() {
         let mut app = app();
-        app.feed = search_feed(); // three videos: v0 v1 v2
+        app.feed = search_feed();
         app.table_state.select(Some(0));
 
-        // j at the bottom lands on the top (loop scroll).
         app.table_state.select(Some(2));
         app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.table_state.selected(), Some(0), "j past the end wraps");
 
-        // k at the top lands on the bottom.
         app.table_state.select(Some(0));
         app.handle_key(key(KeyCode::Char('k')));
         assert_eq!(app.table_state.selected(), Some(2), "k past the top wraps");
 
-        // Inside the list it steps normally, no wrapping.
         app.table_state.select(Some(1));
         app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.table_state.selected(), Some(2), "j steps down in range");
         app.handle_key(key(KeyCode::Char('k')));
         assert_eq!(app.table_state.selected(), Some(1), "k steps up in range");
 
-        // A ten-row page step wraps too: from row 2, PageUp lands on row 1
-        // ((2 - 10) mod 3 == 1).
         app.table_state.select(Some(2));
         app.handle_key(key(KeyCode::PageUp));
         assert_eq!(app.table_state.selected(), Some(1), "PageUp wraps the page");
 
-        // An empty list never crashes on a move.
         app.feed.items.clear();
         app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.table_state.selected(), None);
@@ -2696,20 +2457,16 @@ mod tests {
     #[test]
     fn grid_movement_steps_rows_and_stops_at_the_bottom() {
         let mut app = app();
-        app.feed = search_feed(); // three videos
-        app.grid_columns = 2; // v0 v1 / v2
+        app.feed = search_feed();
+        app.grid_columns = 2;
         app.table_state.select(Some(0));
 
-        // Down a row keeps the column: v0 -> v2.
         app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.table_state.selected(), Some(2));
 
-        // Down again is the end of the grid, so it stays put instead of
-        // wrapping to the top.
         app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.table_state.selected(), Some(2));
 
-        // Up returns to v0, and Left/Right step a single card.
         app.handle_key(key(KeyCode::Char('k')));
         assert_eq!(app.table_state.selected(), Some(0));
         app.handle_key(key(KeyCode::Right));

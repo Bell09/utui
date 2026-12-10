@@ -8,8 +8,6 @@ use std::path::Path;
 const MAX_SAVED: usize = 1_000;
 const MAX_HISTORY: usize = 250;
 const MAX_SEARCHES: usize = 60;
-/// The play queue stays small on purpose: it is a "play these next" list,
-/// not a library.
 const MAX_QUEUE: usize = 250;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,16 +16,12 @@ pub struct HistoryEntry {
     pub watched_at: i64,
 }
 
-/// The feed shown on the previous run so the next launch opens right into it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct RememberedFeed {
-    /// Home-menu shortcut key (Saved / History / Subscriptions / Watch Later ...).
     pub home_key: Option<String>,
-    /// Direct source URL when the feed came from search/channel/playlist views.
     pub source: Option<String>,
     pub title: Option<String>,
-    /// Cookie-backed feeds remember that they need `cookies_browser`.
     pub auth: bool,
 }
 
@@ -37,14 +31,10 @@ pub struct Store {
     pub saved: Vec<Video>,
     pub liked: Vec<Video>,
     pub watch_later: Vec<Video>,
-    /// The play queue, in play order: the front plays next.
     pub queue: Vec<Video>,
     pub history: Vec<HistoryEntry>,
-    /// Newest first.
     pub search_history: Vec<String>,
     pub last_feed: Option<RememberedFeed>,
-    /// Unix seconds of the last GitHub release check (successful or not), so a
-    /// restart does not re-check more than once a day.
     pub last_update_check: Option<i64>,
 }
 
@@ -62,8 +52,6 @@ impl Store {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        // Stream the pretty JSON into one buffer instead of building the
-        // String and then copying it again for the write.
         let mut body = Vec::with_capacity(1024);
         serde_json::to_writer_pretty(&mut body, self).context("could not serialize library")?;
         write_atomic(path, &body)
@@ -77,8 +65,6 @@ impl Store {
         deduplicate_videos(&mut self.watch_later);
         self.watch_later.truncate(MAX_SAVED);
 
-        // The queue may hold the same video twice on purpose (play it
-        // twice), so it is only bounded — never deduplicated.
         self.queue.truncate(MAX_QUEUE);
 
         let mut seen = std::collections::HashSet::new();
@@ -98,7 +84,6 @@ impl Store {
         self.saved.iter().any(|video| video.id == id)
     }
 
-    /// Adds or removes a video. Returns true when the video is now saved.
     pub fn toggle_saved(&mut self, video: &Video) -> bool {
         if let Some(position) = self.saved.iter().position(|saved| saved.id == video.id) {
             self.saved.remove(position);
@@ -118,19 +103,16 @@ impl Store {
         self.watch_later.iter().any(|video| video.id == id)
     }
 
-    /// `X`: queue a video to play next — the front of the queue.
     pub fn queue_insert_next(&mut self, video: &Video) {
         self.queue.insert(0, video.clone());
         self.queue.truncate(MAX_QUEUE);
     }
 
-    /// `Z`: queue a video at the end, after everything already queued.
     pub fn queue_append(&mut self, video: &Video) {
         self.queue.push(video.clone());
         self.queue.truncate(MAX_QUEUE);
     }
 
-    /// Forces the liked-mirror into an exact state (used after account sync).
     pub fn set_like(&mut self, video: &Video, on: bool) {
         self.liked.retain(|liked| liked.id != video.id);
         if on {
@@ -139,7 +121,6 @@ impl Store {
         }
     }
 
-    /// Forces the Watch Later mirror into an exact state (used after account sync).
     pub fn set_watch_later(&mut self, video: &Video, on: bool) {
         self.watch_later.retain(|queued| queued.id != video.id);
         if on {
@@ -171,7 +152,6 @@ impl Store {
         self.search_history.truncate(MAX_SEARCHES);
     }
 
-    /// Resolve `!1`, `!2`, ... against newest-first search history.
     pub fn recall_search(&self, input: &str) -> String {
         resolve_recall(input, &self.search_history)
     }
@@ -217,8 +197,6 @@ mod tests {
 
     #[test]
     fn saves_and_reloads_the_library() {
-        // The save path streams JSON into a byte buffer; a round trip proves
-        // the file still loads back into the same store.
         let path =
             std::env::temp_dir().join(format!("utui-store-save-{}.json", std::process::id()));
         let mut store = Store::default();
@@ -267,7 +245,6 @@ mod tests {
         let raw = serde_json::to_string(&store).unwrap();
         let round: Store = serde_json::from_str(&raw).unwrap();
         assert_eq!(round.last_feed, store.last_feed);
-        // Older state files without the field still load.
         let old: Store = serde_json::from_str(r#"{"saved":[],"history":[]}"#).unwrap();
         assert!(old.last_feed.is_none());
     }

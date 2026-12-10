@@ -13,34 +13,25 @@ use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Padding, Paragra
 use ratatui::Frame;
 use std::time::Instant;
 
-/// The decorative underline motif under the search input.
 const TOP_RULE: &str =
     ".▷'────°,───────｡“─────────────˚｡────────────˳◜───────────｡`──────────°,──────────,'─────────`,────────.`───────',──────⸝'─────`.────.ᐣ───ᐟ.──.ᐟ─~";
 
-/// Decorative rule provided by the user, rendered flipped (reversed)
-/// just above the keybind guide.
 const BOTTOM_RULE: &str =
     "°·────────°,───────────｡“───────────────˚｡──────────────˳◜─────────────｡`────────────°,────────────,'───────────`,──────────.`─────────',────────⸝'───────`.──────.ᐣ─────ᐟ.────.ᐟ───.'──'.─~";
 
-/// Reverse a string character by character for the flipped bottom rule.
 fn flip_rule(s: &str) -> String {
     s.chars().rev().collect()
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, now: Instant) {
     let area = frame.area();
-    // Covers shown as real terminal images float above the cells ratatui
-    // draws. Every frame declares which placements it wants; anything else is
-    // removed when the frame ends.
     app.kitty_covers.begin_frame((area.width, area.height));
-    // No background paint: the terminal's own surface (transparency,
-    // blur, wallpaper) shows through everywhere.
     let layout = Layout::vertical([
-        Constraint::Length(1), // search prompt
-        Constraint::Length(1), // decorative rule
-        Constraint::Min(0),    // list + preview (feed bar menu on top row)
-        Constraint::Length(1), // flipped decorative rule
-        Constraint::Length(1), // status message (left) + keybind guide (right)
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
     ])
     .split(area);
 
@@ -57,8 +48,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, now: Instant) {
         draw_overlay(frame, area, app, overlay);
     }
 
-    // Remove placements the frame no longer wants (an overlay hides the grid,
-    // the page scrolled, a cover left the cache). This only writes commands.
     app.kitty_covers.finish_frame();
 }
 
@@ -69,12 +58,8 @@ fn draw_home(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
     draw_feed_content(frame, sections[1], app, now);
 }
 
-/// The marks between the bar entries, echoing the decorative rules:
-/// "f Feeds ,' w Watch Later `. l Liked videos ,` s Saved videos `, h History".
 const BAR_MARKS: [&str; 4] = [",'", "`.", ",`", "`,"];
 
-/// One compact line of feed shortcuts; each letter wears its own pywal
-/// palette colour (colors 1-5), and the selected entry is also bold.
 fn draw_home_menu(frame: &mut Frame, area: Rect, app: &mut App) {
     if area.height == 0 || area.width < 20 {
         return;
@@ -91,8 +76,6 @@ fn draw_home_menu(frame: &mut Frame, area: Rect, app: &mut App) {
             ));
         }
         let selected = index == app.home_index;
-        // f/w/l/s/h keep their own palette colours even when selected; the
-        // bold modifier and the title colour carry the selection instead.
         let mut key_style =
             Style::default().fg(app.theme.bar_keys[index % app.theme.bar_keys.len()]);
         if selected {
@@ -105,9 +88,6 @@ fn draw_home_menu(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             Style::default().fg(app.theme.text)
         };
-        // The bar shows the letter that jumps to each feed on this view.
-        // The letter carries the space ("f Feeds") and the separator owns
-        // the padding, so each mark sits in one space on both sides.
         spans.push(Span::styled(item.key.to_string(), key_style));
         spans.push(Span::styled(format!(" {}", item.title), title_style));
     }
@@ -121,33 +101,19 @@ fn draw_browse(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
     draw_feed_content(frame, area, app, now);
 }
 
-/// Cards per row the grid aims for. Wide terminals show all of them; narrow
-/// ones fit fewer rather than squeezing a card illegibly small.
 const GRID_COLUMNS: usize = 8;
-/// Smallest slot worth drawing a card in, art plus gap.
 const MIN_CARD_SLOT: u16 = 16;
-/// Empty columns between two cards' art. Kept small: with a fixed number
-/// of cards per row this is the only knob that makes the art itself bigger.
 const CARD_GAP_X: u16 = 2;
-/// Blank rows between a card's meta row and the next row of art.
 const CARD_GAP_Y: u16 = 2;
-/// Breathing room between the feed banner (or decorative rule) and the grid.
 const GRID_PAD_TOP: u16 = 1;
 
-/// Where every card of one frame goes. The art box is derived from the
-/// terminal width so the grid always fits its column count, while the cached
-/// cover canvas keeps its fixed high-resolution aspect.
 #[derive(Debug, Clone, Copy)]
 struct CardGrid {
     columns: usize,
-    /// Columns from one card's left edge to the next.
     slot: u16,
-    /// Art box of one card, in cells.
     art_cols: u16,
     art_rows: u16,
-    /// Rows from one card row's top to the next.
     row_stride: u16,
-    /// Left edge of the first card.
     x: u16,
 }
 
@@ -155,8 +121,6 @@ fn card_grid(area: Rect) -> CardGrid {
     let columns = usize::from((area.width / MIN_CARD_SLOT).clamp(1, GRID_COLUMNS as u16));
     let slot = area.width / columns as u16;
     let art_cols = slot.saturating_sub(CARD_GAP_X).max(4);
-    // Keep the card's on-screen aspect (a cell is about twice as tall as it
-    // is wide) while rounding the art to whole rows.
     let art_rows = ((u32::from(art_cols) * u32::from(CARD_ART_ROWS) + u32::from(CARD_ART_COLS) / 2)
         / u32::from(CARD_ART_COLS))
     .max(2) as u16;
@@ -166,9 +130,6 @@ fn card_grid(area: Rect) -> CardGrid {
         art_cols,
         art_rows,
         row_stride: art_rows + 2 + CARD_GAP_Y,
-        // Centre the grid on the cards themselves: the last card in a row
-        // needs no gap after it, and counting that trailing gap would make
-        // the right edge look wider than the left.
         x: area.x + (area.width - (columns as u16 * slot).saturating_sub(CARD_GAP_X)) / 2,
     }
 }
@@ -177,8 +138,6 @@ fn draw_feed_content(frame: &mut Frame, area: Rect, app: &mut App, now: Instant)
     draw_cards(frame, area, app, now);
 }
 
-/// A one-row banner for paged feeds and the play queue, naming the window or
-/// the keys that edit the queue. Returns the area left for the cards.
 fn feed_banner(frame: &mut Frame, area: Rect, app: &App) -> Rect {
     if app.feed_page > 1 {
         let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
@@ -212,18 +171,12 @@ fn feed_banner(frame: &mut Frame, area: Rect, app: &App) -> Rect {
     }
 }
 
-/// Render the feed as a grid of thumbnail cards: a small cover, the title
-/// underneath, and a number/duration/views meta row. The viewport follows the
-/// selection, so `j`/`k` scroll the grid one card at a time.
 fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
-    // The page/queue banner stays visible while its items load, so a paging
-    // fetch does not look like a plain empty screen.
     let area = feed_banner(frame, area, app);
     if app.feed.items.is_empty() {
         draw_empty(frame, area, app, now);
         return;
     }
-    // A blank row above the grid keeps the first row of art off the banner.
     let area = Rect {
         y: area.y.saturating_add(GRID_PAD_TOP),
         height: area.height.saturating_sub(GRID_PAD_TOP),
@@ -231,8 +184,6 @@ fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
     };
 
     let grid = card_grid(area);
-    // Vertical movement steps a whole row, so the key map needs the width of
-    // the grid the user is looking at.
     app.grid_columns = grid.columns;
     let total_rows = app.feed.items.len().div_ceil(grid.columns);
     let visible_rows = usize::from((area.height / grid.row_stride).max(1));
@@ -242,20 +193,14 @@ fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
         .unwrap_or(0)
         .min(app.feed.items.len() - 1);
     let selected_row = selected / grid.columns;
-    // Keep the selected card roughly centered, clamped to the ends, without
-    // storing a scroll position that could drift from the selection.
     let first_row = selected_row
         .saturating_sub(visible_rows / 2)
         .min(total_rows.saturating_sub(visible_rows));
 
     let page_offset = app.feed_page.saturating_sub(1) * app.config.results;
     let show_views = !app.feed_hides_view_counts();
-    // An overlay sits over the grid; hiding the pictures keeps them out of the
-    // panel's way, and `finish_frame` removes them.
     let show_art = app.overlay.is_none();
     let mut wanted: Vec<usize> = Vec::new();
-    // Placements are queued after the immutable walk, because `want` needs
-    // the placer mutably while the cards are borrowed from `app`.
     let mut kitty: Vec<(u32, std::sync::Arc<Vec<u8>>, u16, u16)> = Vec::new();
 
     {
@@ -276,19 +221,12 @@ fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
                 }
                 let video = &view.feed.items[index];
 
-                // A card on the last visible row may only partly fit; clip
-                // every piece to the grid area so nothing is drawn past the
-                // terminal buffer.
                 let art = Rect::new(x, y, grid.art_cols, grid.art_rows).intersection(area);
                 if !art.is_empty() {
                     match view.covers.cover(&video.id) {
                         Some(Cover::Blocks(image)) => draw_cover(frame, art, image),
                         Some(Cover::Kitty(cover)) if view.kitty_art => {
-                            // The cells under a real image are kept blank, so
-                            // nothing peeks out while it is placed or removed.
                             frame.render_widget(Clear, art);
-                            // A partly visible art box would squash the
-                            // picture, so wait for the row to scroll fully in.
                             if show_art && art.width == grid.art_cols && art.height == grid.art_rows
                             {
                                 kitty.push((cover.id, cover.png.clone(), art.x, art.y));
@@ -335,16 +273,11 @@ fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
             .want(id, &png, x, y, grid.art_cols, grid.art_rows);
     }
 
-    // Only cards on screen ask for a cover. New cards are requested as they
-    // scroll in; everything already requested keeps loading in the background.
     for index in wanted {
         app.ensure_cover(index);
     }
 }
 
-/// The title row under a card's art. The selected card gets the same full-width
-/// bar as the old list rows, with the `▌` cursor; the title keeps its own
-/// colours otherwise.
 fn card_title(app: &App, video: &Video, selected: bool, width: u16) -> Line<'static> {
     let mut room = usize::from(width);
     let mut spans: Vec<Span<'static>> = Vec::new();
@@ -403,10 +336,6 @@ fn card_title(app: &App, video: &Video, selected: bool, width: u16) -> Line<'sta
     line
 }
 
-/// The small meta row: item number, then duration and views. Numbers continue
-/// across pages, so page 2 starts at 51 with a 50-item window. The card is
-/// narrow when many fit per row, so each field is added only while it still
-/// fits: a clipped "162" without its unit would read as a lie.
 fn card_meta(
     app: &App,
     video: &Video,
@@ -414,8 +343,6 @@ fn card_meta(
     show_views: bool,
     width: u16,
 ) -> Line<'static> {
-    // Duration and views read as one white field ("15:11 ~ 23.5K"); only the
-    // number separator stays muted.
     let text = Style::default().fg(Color::White);
     let mut spans = vec![
         Span::styled(number.to_string(), Style::default().fg(Color::White)),
@@ -433,7 +360,6 @@ fn card_meta(
     if show_views {
         if let Some(count) = video.view_count {
             let views = format_views(Some(count));
-            // " ~ " plus the count itself.
             if used + 3 + views.len() <= room {
                 spans.push(Span::styled(" ~ ", Style::default().fg(Color::White)));
                 spans.push(Span::styled(views, text));
@@ -443,15 +369,10 @@ fn card_meta(
     Line::from(spans)
 }
 
-/// Draw one cover into its cell box: every terminal cell is a 2×2 quadrant,
-/// so the picture needs no graphics protocol and works in any terminal.
 fn draw_cover(frame: &mut Frame, area: Rect, image: &image::RgbaImage) {
     if area.width == 0 || area.height == 0 || image.width() == 0 || image.height() == 0 {
         return;
     }
-    // The cached canvas has a fixed size, but the card's art box follows the
-    // terminal width. Map every sampled pixel back into the source so the
-    // picture is scaled, never cropped to its top-left corner.
     let (box_w, box_h) = (u32::from(area.width), u32::from(area.height));
     let pixel = |x: u32, y: u32| {
         let sx = (x * image.width() / (box_w * 2)).min(image.width() - 1);
@@ -476,8 +397,6 @@ fn draw_cover(frame: &mut Frame, area: Rect, image: &image::RgbaImage) {
     frame.render_widget(Paragraph::new(Text::from(lines)), area);
 }
 
-/// One quadrant-block cell from its four pixels: pick the most common pixel as
-/// the background and draw the rest with the matching block glyph.
 fn quadrant_span(pixels: &[image::Rgba<u8>; 4]) -> Span<'static> {
     let color = |pixel: &image::Rgba<u8>| Color::Rgb(pixel[0], pixel[1], pixel[2]);
 
@@ -490,8 +409,6 @@ fn quadrant_span(pixels: &[image::Rgba<u8>; 4]) -> Span<'static> {
         }
     }
     let background = (0..4).max_by_key(|&i| counts[i]).unwrap_or(0);
-    // At most four entries, so this stays on the stack: the cover grid calls
-    // this once per cell on every frame.
     let mut minority = [0usize; 4];
     let mut distinct = 0usize;
     for (i, &pixel) in pixels.iter().enumerate() {
@@ -505,8 +422,6 @@ fn quadrant_span(pixels: &[image::Rgba<u8>; 4]) -> Span<'static> {
         return Span::styled(" ", Style::default().bg(color(&pixels[background])));
     }
     if distinct == 3 {
-        // One background pixel among three distinct colours: paint it as the
-        // foreground against the first minority colour.
         let glyph = ["▘", "▝", "▖", "▗"][background];
         return Span::styled(
             glyph,
@@ -543,9 +458,6 @@ fn draw_empty(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
     } else {
         "no results · press / to search".to_string()
     };
-    // Long yt-dlp errors are wrapped instead of clipped: an error the user
-    // cannot read is no better than no error at all. The estimated line count
-    // keeps short states (loading, "no results") on the middle row.
     let width = area.width.saturating_sub(4).clamp(1, 100);
     let estimated = message.chars().count().div_ceil(usize::from(width)) as u16;
     let height = estimated.clamp(1, area.height.clamp(1, 8));
@@ -562,7 +474,6 @@ fn draw_empty(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
 }
 
 fn draw_status(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
-    // Message on the left, keybind guide pinned to the right of the same row.
     let full: Vec<(&str, &str)> = vec![
         ("enter", "play"),
         ("d", "download"),
@@ -583,7 +494,6 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
         ("/", "search"),
         ("q", "quit"),
     ];
-    // Leave room for the status message before picking the guide.
     let available = usize::from(area.width).saturating_sub(24);
     let (full_guide, full_width) = guide_line(&full, " · ", &app.theme);
     let (guide, guide_w) = if full_width <= available {
@@ -599,8 +509,6 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
     let chunks =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(guide_width)]).split(area);
 
-    // Message: live search guidance while the search row is focused,
-    // otherwise toast → download → fetch spinner → library counts.
     let left = if let Some(Overlay::Search(input)) = &app.overlay {
         let hint = if crate::app::App::looks_like_url(&input.value) {
             "enter opens this url  ·  esc cancel".to_string()
@@ -633,8 +541,6 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
                 app.theme.warn,
             )
         } else if app.loading {
-            // The removed header used to carry the fetch spinner; keep it
-            // visible while a feed loads and no toast is up.
             (
                 format!(
                     "{} {}",
@@ -664,8 +570,6 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
 
 fn draw_overlay(frame: &mut Frame, area: Rect, app: &App, overlay: &Overlay) {
     match overlay {
-        // The search prompt renders in its own row (see draw_search); its
-        // live hints take over the status line while it is focused.
         Overlay::Search(_) => {}
         Overlay::Quality { index } => draw_quality(frame, area, app, *index),
         Overlay::Help => draw_help(frame, area, app),
@@ -673,17 +577,12 @@ fn draw_overlay(frame: &mut Frame, area: Rect, app: &App, overlay: &Overlay) {
     }
 }
 
-/// The daily-release popup: current and latest version, with a link to the
-/// release page. Deliberately tiny and styled like the quality picker.
 fn draw_update(frame: &mut Frame, area: Rect, app: &App, update: &crate::update::Update) {
     if area.width < 20 || area.height < 4 {
         return;
     }
     let width = area.width.saturating_sub(8).clamp(30, 58).min(area.width);
     let rect = centered(area, width, 3);
-    // Clear the whole row band, not just the narrow panel: on a first run the
-    // empty-feed hints sit on the same rows and would otherwise show through
-    // on either side of the notice.
     let band = Rect::new(area.x, rect.y, area.width, rect.height.min(area.height));
     frame.render_widget(Clear, band);
 
@@ -722,8 +621,6 @@ fn draw_update(frame: &mut Frame, area: Rect, app: &App, update: &crate::update:
     );
 }
 
-/// The `d` quality picker: a centered panel listing the offered qualities;
-/// Enter downloads the highlighted one.
 fn draw_quality(frame: &mut Frame, area: Rect, app: &App, index: usize) {
     if area.width < 20 || area.height < 4 {
         return;
@@ -789,10 +686,6 @@ fn draw_quality(frame: &mut Frame, area: Rect, app: &App, index: usize) {
     );
 }
 
-/// ytmtui-style decorative rule under the search input: one full copy of the
-/// motif (or the row width, whichever is shorter) so ultra-wide terminals
-/// keep its intended shape, painted in the same pywal color ytmtui uses for
-/// its rule (color6 / accent2).
 fn draw_rule(frame: &mut Frame, area: Rect, theme: &Theme) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -808,15 +701,12 @@ fn draw_rule(frame: &mut Frame, area: Rect, theme: &Theme) {
     );
 }
 
-/// The user-provided decorative rule, flipped (reversed) and rendered flush
-/// against the right edge above the status row — no trailing space.
 fn draw_bottom_rule(frame: &mut Frame, area: Rect, app: &App) {
     if area.height == 0 || area.width == 0 {
         return;
     }
     let flipped = flip_rule(BOTTOM_RULE);
     let chars: Vec<char> = flipped.chars().collect();
-    // Keep the rule's tail so its last glyph lands on the screen edge.
     let width = usize::from(area.width).min(chars.len());
     let tail: String = chars[chars.len() - width..].iter().collect();
     let start_x = area
@@ -831,9 +721,6 @@ fn draw_bottom_rule(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-/// The search prompt is part of the screen, not a popup: it sits in its own
-/// top row (ytmtui style). `/` focuses it and the cursor appears; otherwise a
-/// muted placeholder shows what it accepts.
 fn draw_search(frame: &mut Frame, area: Rect, app: &App) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -1011,9 +898,6 @@ fn hint_line(hints: &[(&str, &str)], theme: &Theme) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The right-side key guide: key picked out in the accent bold, label muted,
-/// custom separator — returned with its rendered width so the status layout
-/// can budget the message next to it.
 fn guide_line(hints: &[(&str, &str)], separator: &str, theme: &Theme) -> (Line<'static>, usize) {
     let mut spans = Vec::new();
     let mut width = 0usize;
@@ -1090,7 +974,6 @@ mod tests {
         App::new(paths, Config::default(), Store::default())
     }
 
-    /// Every cell symbol on screen, in reading order.
     fn screen_text(terminal: &Terminal<TestBackend>) -> String {
         let buffer = terminal.backend().buffer();
         (0..buffer.area.height)
@@ -1127,7 +1010,6 @@ mod tests {
             .unwrap();
         let buffer = terminal.backend().buffer();
 
-        // The "quality ·" title starts on the panel's left edge.
         let mut start = None;
         for y in 0..buffer.area.height {
             let row: String = (0..buffer.area.width)
@@ -1140,8 +1022,6 @@ mod tests {
         }
         let start = start.expect("quality picker not drawn");
 
-        // The panel is centered, not flush against the right edge: its left
-        // edge sits at (width - panel_width) / 2.
         let panel_width = ((buffer.area.width / 4).clamp(22, 34)) as i32;
         let expected = (buffer.area.width as i32 - panel_width) / 2;
         assert_eq!(
@@ -1315,8 +1195,6 @@ mod tests {
         };
         app.table_state.select(Some(0));
 
-        // Left half red, right half blue, so the card must produce glyphs and
-        // not just a solid run of spaces.
         let (canvas_w, canvas_h) = (CARD_ART_COLS * 2, CARD_ART_ROWS * 2);
         let mut image = image::RgbaImage::from_pixel(
             u32::from(canvas_w),
@@ -1337,8 +1215,6 @@ mod tests {
         let all = screen_text(&terminal);
         assert!(all.contains("Thumbnail"), "{all}");
 
-        // Browse starts its content at the third row (search, rule, cards),
-        // after the grid's top padding; the grid is centred horizontally.
         let buffer = terminal.backend().buffer();
         let grid = card_grid(Rect::new(0, 0, 150, 40));
         let art_y = 2 + GRID_PAD_TOP;
@@ -1352,8 +1228,6 @@ mod tests {
         }
         assert!(coloured, "cover art cells were not painted: {all}");
 
-        // The selected card's title wears the selection bar across the whole
-        // art width, with the cursor mark in front.
         let title_y = art_y + grid.art_rows;
         let bar = app.theme.selection_bg;
         for x in grid.x..grid.x + grid.art_cols {
@@ -1414,8 +1288,6 @@ mod tests {
             "wrong cover box: {sent}"
         );
 
-        // The cells under the picture stay blank so no quadrant glyph can
-        // peek out around it.
         let all = screen_text(&terminal);
         assert!(all.contains("Picture"), "{all}");
         let buffer = terminal.backend().buffer();
@@ -1431,7 +1303,6 @@ mod tests {
             }
         }
 
-        // A steady frame transfers and places nothing.
         std::mem::take(app.kitty_covers.output());
         terminal
             .draw(|frame| draw(frame, &mut app, Instant::now()))
@@ -1475,8 +1346,6 @@ mod tests {
             .unwrap();
         assert!(!app.kitty_covers.output().is_empty());
 
-        // Opening the quality picker hides the grid, so the placement is
-        // deleted while the image stays cached for when the panel closes.
         std::mem::take(app.kitty_covers.output());
         app.overlay = Some(Overlay::Quality { index: 0 });
         terminal
@@ -1489,9 +1358,6 @@ mod tests {
 
     #[test]
     fn a_partly_visible_bottom_row_is_clipped_not_panicking() {
-        // 150×39 leaves a card grid 35 rows tall: with 11-row cards the
-        // fourth row starts at y=35 and runs past the buffer, which used to
-        // panic in the Paragraph renderer.
         let backend = TestBackend::new(150, 39);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = app();
@@ -1551,7 +1417,6 @@ mod tests {
         let all = screen_text(&terminal);
         assert!(all.contains(" page 2"), "banner missing: {all}");
 
-        // Page one carries no banner.
         app.feed_page = 1;
         terminal
             .draw(|frame| draw(frame, &mut app, Instant::now()))
@@ -1584,14 +1449,12 @@ mod tests {
         };
         app.table_state.select(Some(0));
 
-        // Page 1 numbers 1..3 — nothing like 51 is on screen.
         terminal
             .draw(|frame| draw(frame, &mut app, Instant::now()))
             .unwrap();
         let all = screen_text(&terminal);
         assert!(!all.contains("51"), "page 1 must not show 51: {all}");
 
-        // Page 2 of the same list continues at 51 (offset 50 + index).
         app.feed_page = 2;
         terminal
             .draw(|frame| draw(frame, &mut app, Instant::now()))
@@ -1603,8 +1466,6 @@ mod tests {
 
     #[test]
     fn watch_later_and_liked_feeds_hide_view_counts() {
-        // Wide enough that a normal feed's card shows its view count; the
-        // hidden-count feeds must drop it even here.
         let backend = TestBackend::new(200, 40);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = app();
@@ -1626,17 +1487,13 @@ mod tests {
         };
         app.table_state.select(Some(0));
 
-        // The view count column is hidden here — no "123.5K" on the row.
         terminal
             .draw(|frame| draw(frame, &mut app, Instant::now()))
             .unwrap();
         let all = screen_text(&terminal);
-        // The card is narrow, so the meta row may clip the count; the
-        // visible prefix is what matters.
         assert!(!all.contains("123.5"), "watch later must hide views: {all}");
         assert!(all.contains("Watch later"), "{all}");
 
-        // Liked videos hide it too.
         app.feed.source = "https://www.youtube.com/playlist?list=LL".into();
         terminal
             .draw(|frame| draw(frame, &mut app, Instant::now()))
@@ -1644,7 +1501,6 @@ mod tests {
         let all = screen_text(&terminal);
         assert!(!all.contains("123.5"), "liked must hide views: {all}");
 
-        // A normal feed keeps the column.
         app.feed.source = "https://www.youtube.com/feed/subscriptions".into();
         terminal
             .draw(|frame| draw(frame, &mut app, Instant::now()))
@@ -1669,7 +1525,6 @@ mod tests {
         assert!(all.contains("l Liked videos"), "{all}");
         assert!(all.contains("s Saved videos"), "{all}");
         assert!(all.contains("h History"), "{all}");
-        // The marks between entries echo the decorative rules.
         assert!(
             all.contains(
                 "f Feeds ,' w Watch Later `. l Liked videos ,` s Saved videos `, h History"
@@ -1706,11 +1561,9 @@ mod tests {
         let all = screen_text(&terminal);
         assert!(all.contains("First"), "{all}");
         assert!(all.contains("Second"), "{all}");
-        // The banner names the keys that edit and play the queue.
         assert!(all.contains("J/K"), "queue banner: {all}");
         assert!(all.contains("play from here"), "queue banner: {all}");
 
-        // The empty queue explains how to fill it instead of a blank list.
         app.store.queue.clear();
         app.show_queue(false);
         terminal

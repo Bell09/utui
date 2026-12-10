@@ -1,17 +1,3 @@
-//! Colour theme: a 16-colour palette detected from the desktop's wallpaper
-//! theming tool, mapped onto semantic UI roles.
-//!
-//! pywal, wallust and matugen all produce compatible palettes. We look in
-//! their cache/config directories (and at JSON template outputs declared in
-//! their configs), pick the newest valid palette, and watch it live so a
-//! wallpaper change repaints the running TUI. If none is present we fall
-//! back to the terminal's own colours with a single accent.
-//!
-//! There is deliberately no background mapping — the frame never paints a
-//! background, so the terminal's own surface (transparency, blur) shows
-//! through. The one exception is the selected row: its fill comes from the
-//! palette so the cursor reads like a solid bar, utmusix-style.
-
 use ratatui::style::Color;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -19,19 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
-/// Terminal defaults: used when no palette file exists, and as per-colour
-/// fallbacks when a palette lacks a slot.
 pub const DEFAULT_TEXT: Color = Color::Reset;
 pub const DEFAULT_MUTED: Color = Color::DarkGray;
 pub const DEFAULT_ACCENT: Color = Color::Cyan;
 pub const DEFAULT_SUCCESS: Color = Color::Green;
 pub const DEFAULT_WARN: Color = Color::Yellow;
 pub const DEFAULT_ERROR: Color = Color::Red;
-/// Selected row: dark text on the accent fill, the utmusix cursor look.
 pub const DEFAULT_SELECTION_FG: Color = Color::Black;
 pub const DEFAULT_SELECTION_BG: Color = DEFAULT_ACCENT;
-/// Home-bar feed letters when no palette is available: colors 1-5 in the
-/// terminal's own palette.
 pub const DEFAULT_BAR_KEYS: [Color; 5] = [
     DEFAULT_ERROR,
     DEFAULT_SUCCESS,
@@ -42,27 +23,16 @@ pub const DEFAULT_BAR_KEYS: [Color; 5] = [
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
-    /// Primary text (color7).
     pub text: Color,
-    /// Secondary text: meta, hairlines, status (color8).
     pub muted: Color,
-    /// Primary accent: prefixes, focused keys (color4).
     pub accent: Color,
-    /// Second accent (color6) — the decorative rule under the search input.
     pub accent2: Color,
-    /// The app name in the header (color13).
     pub brand: Color,
-    /// Success messages (color2).
     pub success: Color,
-    /// Warnings (color3).
     pub warn: Color,
-    /// Errors (color1).
     pub error: Color,
-    /// Text on the selected row (color0, the palette background).
     pub selection_fg: Color,
-    /// Fill behind the selected row (color4, the primary accent).
     pub selection_bg: Color,
-    /// Home-bar feed letters f/w/l/s/h, one palette color each (colors 1-5).
     pub bar_keys: [Color; 5],
 }
 
@@ -85,8 +55,6 @@ impl Default for Theme {
 }
 
 impl Theme {
-    /// Load the newest palette, returning the file it came from so the live
-    /// watcher can follow it.
     pub fn load_with_source() -> Option<(Self, PathBuf)> {
         for (path, _) in palette_files_by_mtime() {
             if let Some(theme) = Self::reload_from(&path) {
@@ -96,9 +64,6 @@ impl Theme {
         None
     }
 
-    /// The newest palette file that actually parses. Used by the poller;
-    /// validation is cached by mtime, so a file being rewritten in place is
-    /// skipped until the write finishes without re-parsing every tick.
     pub fn source_file() -> Option<PathBuf> {
         palette_files_by_mtime()
             .into_iter()
@@ -106,9 +71,6 @@ impl Theme {
             .map(|(path, _)| path)
     }
 
-    /// The newest existing palette candidate, whether or not it parses right
-    /// now. The poller uses this to distinguish "no theming tool at all" from
-    /// "the newest file is still being written".
     pub fn latest_file() -> Option<PathBuf> {
         palette_files_by_mtime()
             .into_iter()
@@ -116,16 +78,10 @@ impl Theme {
             .map(|(path, _)| path)
     }
 
-    /// Re-read one specific palette file. `None` when it can't be parsed:
-    /// tools rewrite their cache in place, so a read racing the write sees a
-    /// partial file — callers keep the current theme instead of flashing to
-    /// the fallback, and retry once the write lands.
     pub fn reload_from(path: &Path) -> Option<Self> {
         load_file(path).map(Self::from_palette)
     }
 
-    /// Map a 16-colour palette onto the semantic roles. colour0 fills the
-    /// selected row; colors 1-5 colour the home-bar feed letters.
     fn from_palette(p: [Color; 16]) -> Self {
         Self {
             text: p[7],
@@ -143,12 +99,6 @@ impl Theme {
     }
 }
 
-/// Candidate palette files from the common wallpaper tools.
-///
-/// The paths derive from XDG directories and config files that do not move
-/// while the app runs, so build them once. `palette_files_by_mtime` still
-/// stats every candidate, but it no longer rebuilds and re-deduplicates the
-/// path list on each poll.
 fn palette_files() -> &'static [PathBuf] {
     static CACHE: OnceLock<Vec<PathBuf>> = OnceLock::new();
     CACHE
@@ -176,8 +126,6 @@ fn palette_files() -> &'static [PathBuf] {
         .as_slice()
 }
 
-/// Existing candidates, newest first. Ties are broken by path so selection is
-/// deterministic when two tools write in the same timestamp tick.
 fn palette_files_by_mtime() -> Vec<(PathBuf, SystemTime)> {
     let mut found = Vec::new();
     for path in palette_files() {
@@ -196,9 +144,6 @@ fn palette_files_by_mtime() -> Vec<(PathBuf, SystemTime)> {
     found
 }
 
-/// Output files declared in matugen/wallust configs, filtered to formats a
-/// palette can live in. Read once at startup: new output paths need a restart,
-/// while palette contents keep reloading live.
 fn tool_config_outputs() -> Vec<PathBuf> {
     static CACHE: OnceLock<Vec<PathBuf>> = OnceLock::new();
     CACHE
@@ -219,9 +164,6 @@ fn tool_config_outputs() -> Vec<PathBuf> {
         .clone()
 }
 
-/// Pull output paths out of the `[templates]` section (and wallust's old
-/// `[[entry]]` sections). This is intentionally a small TOML-line scanner
-/// rather than a full parser: template output paths are simple quoted strings.
 fn config_outputs(path: &Path, keys: &[&str]) -> Vec<PathBuf> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -269,7 +211,6 @@ fn config_outputs(path: &Path, keys: &[&str]) -> Vec<PathBuf> {
     outputs
 }
 
-/// Find `key = ...` (or `entry.key = ...`) and return everything after `=`.
 fn find_assignment<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let mut from = 0;
     while let Some(offset) = line[from..].find(key) {
@@ -289,7 +230,6 @@ fn find_assignment<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
-/// Extract a quoted TOML string, ignoring an inline comment after it.
 fn toml_string(value: &str) -> Option<String> {
     let value = value.trim_start();
     let quote = value.chars().next()?;
@@ -312,8 +252,6 @@ fn toml_string(value: &str) -> Option<String> {
     None
 }
 
-/// Expand `~` and resolve relative output paths against the config's folder.
-/// Only JSON files (and extensionless `colors` files) can be palettes.
 fn resolve_output_path(raw: &str, config_dir: &Path) -> Option<PathBuf> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -370,9 +308,6 @@ fn dedup(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
     unique
 }
 
-/// Cached parse success, keyed by file mtime. Failed parses are deliberately
-/// not cached: a writer can finish within the same timestamp tick, and we want
-/// the next poll to retry rather than ignore the finished palette forever.
 fn is_valid_palette(path: &Path, mtime: SystemTime) -> bool {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, SystemTime>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -393,12 +328,10 @@ fn is_valid_palette(path: &Path, mtime: SystemTime) -> bool {
     valid
 }
 
-/// Parse one palette file, trying the JSON forms first.
 fn load_file(path: &Path) -> Option<[Color; 16]> {
     load_json(path).or_else(|| load_plain(path))
 }
 
-/// Parse a pywal/wallust/Material-role/base16 JSON palette.
 fn load_json(path: &Path) -> Option<[Color; 16]> {
     let text = std::fs::read_to_string(path).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
@@ -408,8 +341,6 @@ fn load_json(path: &Path) -> Option<[Color; 16]> {
         .or_else(|| matugen_palette(&value))
 }
 
-/// Parse the canonical pywal/wallust form: `colors.color0`..`color15`, with
-/// optional `special.background`/`special.foreground` fallbacks.
 fn ansi_palette(value: &Value) -> Option<[Color; 16]> {
     let colors = value.get("colors").unwrap_or(value);
     let special = value.get("special").and_then(Value::as_object);
@@ -444,13 +375,11 @@ fn ansi_palette(value: &Value) -> Option<[Color; 16]> {
     found.then_some(palette)
 }
 
-/// Parse matugen's base16 JSON (base00..base0F) and map it to ANSI roles.
 fn base16_palette(value: &Value) -> Option<[Color; 16]> {
     let root = value.get("base16").unwrap_or(value);
     let slots = base16_slots(root.as_object()?)
         .or_else(|| value.get("colors")?.as_object().and_then(base16_slots))?;
 
-    // base16 -> ANSI: 00 bg, 05 fg, 03 dim, 07 bright, 08..0F accents.
     const MAP: [usize; 16] = [0, 8, 11, 10, 13, 14, 12, 5, 3, 8, 11, 10, 13, 14, 12, 7];
     let mut palette = [Color::Indexed(0); 16];
     for (ansi, base) in MAP.iter().enumerate() {
@@ -473,15 +402,12 @@ fn base16_slots(object: &Map<String, Value>) -> Option<[Option<Color>; 16]> {
             .and_then(|(_, value)| json_color(value));
     }
 
-    // A partial or unrelated object should not masquerade as a palette.
     if slots.iter().filter(|slot| slot.is_some()).count() < 8 {
         return None;
     }
     Some(slots)
 }
 
-/// Parse matugen's Material role JSON, flat or nested under `colors` /
-/// `schemes.dark` / `schemes.light`.
 fn matugen_palette(value: &Value) -> Option<[Color; 16]> {
     role_candidates(value)
         .into_iter()
@@ -546,8 +472,6 @@ fn role(object: &Map<String, Value>, keys: &[&str]) -> Option<Color> {
         .find_map(|key| object.get(*key).and_then(json_color))
 }
 
-/// Read a colour from a JSON string or from matugen's nested
-/// `{ "default": { "hex": "#..." } }` / `{ "dark": { "hex": ... } }` forms.
 fn json_color(value: &Value) -> Option<Color> {
     match value {
         Value::String(text) => parse_hex(text),
@@ -565,7 +489,6 @@ fn json_color(value: &Value) -> Option<Color> {
     }
 }
 
-/// Parse the plain `colors` file (16 hex lines, `color0`..`color15`).
 fn load_plain(path: &Path) -> Option<[Color; 16]> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut palette = [Color::Indexed(0); 16];
@@ -685,7 +608,6 @@ mod tests {
         });
         let palette = base16_palette(&value).expect("base16 parses");
         let theme = Theme::from_palette(palette);
-        // MAP: text = base05, accent = base0D, accent2 = base0C, error = base08.
         assert_eq!(theme.text, Color::Rgb(5 * 15, 100, 200));
         assert_eq!(theme.accent, Color::Rgb(13 * 15, 100, 200));
         assert_eq!(theme.accent2, Color::Rgb(12 * 15, 100, 200));

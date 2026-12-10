@@ -4,8 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Every persistent location Utui uses. Keeping them together makes tests and
-/// alternate XDG layouts straightforward.
 #[derive(Debug, Clone)]
 pub struct Paths {
     pub config_dir: PathBuf,
@@ -56,26 +54,19 @@ impl Paths {
         self.cache_dir.join("thumbs")
     }
 
-    /// Full-resolution PNGs for terminals that show real pictures. Kept apart
-    /// from `thumbs/` because those files are tiny block canvases, and serving
-    /// one to the graphics protocol would cap the quality at 320×180.
     pub fn thumbnail_hd_dir(&self) -> PathBuf {
         self.cache_dir.join("thumbs_hd")
     }
 
-    /// Cached thumbnail file for a video id.
     pub fn thumbnail_file(&self, id: &str) -> PathBuf {
         self.thumb_cache_dir().join(format!("{}.img", safe_id(id)))
     }
 
-    /// Cached card-sized PNG for a video id.
     pub fn kitty_thumbnail_file(&self, id: &str) -> PathBuf {
         self.thumbnail_hd_dir().join(format!("{}.png", safe_id(id)))
     }
 }
 
-/// A video id is already URL-safe, but cache file names must not escape the
-/// cache directory whatever a feed hands us.
 fn safe_id(id: &str) -> String {
     id.chars()
         .map(|character| {
@@ -91,22 +82,13 @@ fn safe_id(id: &str) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Player executable used for both video and audio playback.
     pub player: String,
-    /// Extra arguments passed before the media URL for video playback.
     pub video_args: Vec<String>,
-    /// Extra arguments passed before the media URL for audio-only playback.
     pub audio_args: Vec<String>,
-    /// Number of entries requested from yt-dlp.
     pub results: usize,
-    /// Where downloaded media is stored.
     pub download_dir: PathBuf,
-    /// Optional browser name passed to `yt-dlp --cookies-from-browser`.
     pub cookies_browser: Option<String>,
-    /// Sync likes and Watch Later to the real YouTube account (needs cookies_browser).
     pub account_sync: bool,
-    /// Ask GitHub once a day whether a newer release exists. The check never
-    /// downloads or replaces anything; it only offers a link.
     pub update_check: bool,
 }
 
@@ -190,9 +172,6 @@ impl Config {
     }
 }
 
-/// Add a short explanation above each generated key so the first config file
-/// is self-explanatory. Optional keys that are absent from the TOML (the
-/// cookies browser) get a commented example instead.
 fn annotate(body: &str) -> String {
     const COMMENTS: &[(&str, &str)] = &[
         (
@@ -241,7 +220,6 @@ fn annotate(body: &str) -> String {
     out
 }
 
-/// Make sure a directory used for an external command exists.
 pub fn ensure_dir(path: &Path) -> Result<()> {
     fs::create_dir_all(path)
         .with_context(|| format!("could not create directory {}", path.display()))

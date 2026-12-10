@@ -1,44 +1,11 @@
-//! Feed-card covers over the Kitty graphics protocol.
-//!
-//! A cover is sent to the terminal once, under an image id of its own. Putting
-//! it on screen, moving it while the grid scrolls, and taking it off again are
-//! then tiny commands, not pixels. `CoverPlacer` keeps track of what the
-//! terminal holds and shows, so each frame writes only the difference, and a
-//! steady frame writes nothing.
-//!
-//! Things the protocol makes easy to get wrong, and what is done about them:
-//!
-//! * Images float above the cells ratatui draws, so one left behind outlives
-//!   the card it belonged to. Every frame says which placements it wants;
-//!   anything else on screen is deleted.
-//! * Every command carries `q=2`. Without it the terminal answers each one on
-//!   stdin, and the replies would arrive as phantom key presses.
-//! * Clearing the screen (which ratatui does when the window is resized)
-//!   drops placements and may free stored images. A size change therefore
-//!   forgets what was sent, and covers are sent again when next shown.
-//! * The cursor is saved and restored around each placement, so the text
-//!   cursor ratatui just positioned stays where it is.
-//!
-//! Terminals without the protocol draw the same covers with quadrant blocks;
-//! detection lives in `cards_enabled`.
-
 use std::collections::HashSet;
 use std::io::Write;
 use std::sync::Mutex;
 
-/// Escape bytes that delete every image the placer currently believes the
-/// terminal holds. Kept here because a panic hook cannot borrow the placer:
-/// it runs from anywhere, so it reads this snapshot instead.
 static EMERGENCY_CLEANUP: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
-/// First image id given to a cover. Ids 1-999 stay free for other programs'
-/// inline images, and this app only ever deletes the ids it sent.
 const FIRST_COVER_ID: u32 = 1000;
 
-/// Whether this terminal can show card covers as real images. Kitty, WezTerm,
-/// Ghostty and Konsole speak the protocol. A multiplexer swallows graphics
-/// escapes unless configured for passthrough, so covers stay blocks there;
-/// `UTUI_BLOCK_ART=1` forces the block fallback too.
 pub fn cards_enabled() -> bool {
     let term = std::env::var("TERM").unwrap_or_default();
     let program = std::env::var("TERM_PROGRAM").unwrap_or_default();
@@ -65,7 +32,6 @@ fn blocks_forced() -> bool {
     std::env::var("UTUI_BLOCK_ART").is_ok_and(|value| value == "1")
 }
 
-/// One cover shown over a block of cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Placement {
     pub id: u32,
@@ -76,13 +42,10 @@ pub struct Placement {
 }
 
 impl Placement {
-    /// The terminal's placement id: unique per screen position, so a cover
-    /// shown twice gets two placements and one that stays put keeps its id.
     fn pid(&self) -> u32 {
         ((u32::from(self.y) << 16) | u32::from(self.x)).saturating_add(1)
     }
 
-    /// Same cover at the same position (the size may differ).
     fn same_slot(&self, other: &Placement) -> bool {
         self.id == other.id && self.x == other.x && self.y == other.y
     }
@@ -90,17 +53,11 @@ impl Placement {
 
 pub struct CoverPlacer {
     next_id: u32,
-    /// Image ids the terminal is believed to hold.
     sent: HashSet<u32>,
-    /// Whether anything was ever sent, so exit knows whether to clean up.
     ever_sent: bool,
-    /// What is on screen after the last finished frame.
     placed: Vec<Placement>,
-    /// What the frame being drawn wants.
     wanted: Vec<Placement>,
-    /// Terminal size at the last frame.
     screen: Option<(u16, u16)>,
-    /// Escape bytes waiting to be written after the frame.
     out: Vec<u8>,
 }
 
@@ -117,18 +74,12 @@ impl CoverPlacer {
         }
     }
 
-    /// A fresh terminal image id for a cover about to be cached.
     pub fn alloc_id(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(FIRST_COVER_ID);
         id
     }
 
-    /// Start a frame. A size change means ratatui is about to clear the
-    /// screen, which drops placements and may free stored images: forget
-    /// what was sent (deleting any copy the terminal did keep, so none is
-    /// stranded under an id nobody will use again) and send covers anew as
-    /// they are shown.
     pub fn begin_frame(&mut self, screen: (u16, u16)) {
         self.wanted.clear();
         if self.screen.is_some_and(|last| last != screen) {
@@ -144,9 +95,6 @@ impl CoverPlacer {
         self.screen = Some(screen);
     }
 
-    /// The frame shows cover `id` over `cols` x `rows` cells at (`x`, `y`).
-    /// The picture is sent only the first time the terminal needs it; an
-    /// unchanged placement costs nothing.
     pub fn want(&mut self, id: u32, png: &[u8], x: u16, y: u16, cols: u16, rows: u16) {
         if cols == 0 || rows == 0 || png.is_empty() {
             return;
@@ -162,8 +110,6 @@ impl CoverPlacer {
         if self.placed.contains(&placement) {
             return;
         }
-        // Save the cursor, go to the cover's top-left cell (1-based), draw,
-        // restore: the text cursor ratatui placed is left alone.
         self.out.extend_from_slice(b"\x1b7");
         let _ = write!(self.out, "\x1b[{};{}H", y + 1, x + 1);
         if self.sent.insert(id) {
@@ -176,10 +122,6 @@ impl CoverPlacer {
         self.out.extend_from_slice(b"\x1b8");
     }
 
-    /// End the frame: delete every placement on screen that the frame no
-    /// longer wants. Placements were made first, so a cover that merely moved
-    /// is never without one. The images stay in the terminal, ready to be
-    /// placed again without a transfer.
     pub fn finish_frame(&mut self) {
         for old in &self.placed {
             if !self.wanted.iter().any(|new| new.same_slot(old)) {
@@ -189,8 +131,6 @@ impl CoverPlacer {
         std::mem::swap(&mut self.placed, &mut self.wanted);
     }
 
-    /// The cache dropped cover `id`: free the terminal's copy and any
-    /// placement of it, so terminal memory follows the cache's bound.
     pub fn forget(&mut self, id: u32) {
         if self.sent.remove(&id) {
             delete_image(&mut self.out, id);
@@ -199,9 +139,6 @@ impl CoverPlacer {
         }
     }
 
-    /// Forget every placement and stored image without emitting anything.
-    /// Used after the terminal was left and re-entered (playing media), where
-    /// the alternate screen and its images are gone.
     pub fn reset(&mut self) {
         let had_images = !self.sent.is_empty();
         self.sent.clear();
@@ -213,15 +150,10 @@ impl CoverPlacer {
         }
     }
 
-    /// Whether anything was ever sent, so exit knows whether to clean up.
     pub fn ever_sent(&self) -> bool {
         self.ever_sent
     }
 
-    /// Delete every image this placer sent, for terminal exit. Images owned by
-    /// other programs are left alone. Pending frame output is kept so an
-    /// already queued removal is not lost, then every image still held is
-    /// deleted after it.
     pub fn cleanup(&mut self) -> Vec<u8> {
         self.wanted.clear();
         self.placed.clear();
@@ -233,7 +165,6 @@ impl CoverPlacer {
         out
     }
 
-    /// Refresh the snapshot a panic hook uses to free the terminal's images.
     fn publish_cleanup(&self) {
         let mut bytes = Vec::new();
         for &id in &self.sent {
@@ -244,17 +175,11 @@ impl CoverPlacer {
         }
     }
 
-    /// The escape bytes to write after the frame. The caller writes and
-    /// clears them.
     pub fn output(&mut self) -> &mut Vec<u8> {
         &mut self.out
     }
 }
 
-/// Delete every image the placer sent, for a panic hook that has no access to
-/// the placer. Empty when the snapshot cannot be read (the panic happened
-/// mid-update), where leaving the alternate screen still takes the pictures
-/// off screen.
 pub fn emergency_cleanup() -> Vec<u8> {
     EMERGENCY_CLEANUP
         .try_lock()
@@ -262,8 +187,6 @@ pub fn emergency_cleanup() -> Vec<u8> {
         .unwrap_or_default()
 }
 
-/// `a=T` sends the picture and places it at the cursor in one command. Long
-/// payloads are chunked as the protocol requires.
 fn transmit_and_place(out: &mut Vec<u8>, p: &Placement, png: &[u8]) {
     let payload = base64(png);
     let mut chunks = payload.as_bytes().chunks(4096).peekable();
@@ -288,8 +211,6 @@ fn transmit_and_place(out: &mut Vec<u8>, p: &Placement, png: &[u8]) {
     }
 }
 
-/// `a=p` puts an image the terminal already holds at the cursor. A placement
-/// with the same image and placement id is replaced where it stands.
 fn place(out: &mut Vec<u8>, p: &Placement) {
     let _ = write!(
         out,
@@ -301,17 +222,14 @@ fn place(out: &mut Vec<u8>, p: &Placement) {
     );
 }
 
-/// `d=i` removes one placement and keeps the image data.
 fn delete_placement(out: &mut Vec<u8>, p: &Placement) {
     let _ = write!(out, "\x1b_Ga=d,d=i,i={},p={},q=2\x1b\\", p.id, p.pid());
 }
 
-/// `d=I` removes an image and every placement of it, and frees its data.
 fn delete_image(out: &mut Vec<u8>, id: u32) {
     let _ = write!(out, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\");
 }
 
-/// Base64 for kitty payloads; avoids an extra dependency.
 pub(crate) fn base64(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
@@ -339,8 +257,6 @@ pub(crate) fn base64(data: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    /// The control section of each graphics command in `out`, with its
-    /// payload (empty when there is none), in order.
     fn commands(out: &[u8]) -> Vec<(String, String)> {
         let text = String::from_utf8_lossy(out);
         text.split("\x1b_G")
@@ -366,12 +282,10 @@ mod tests {
         std::mem::take(placer.output())
     }
 
-    /// A picture whose base64 spans several chunks.
     fn png(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()
     }
 
-    /// Run one frame wanting `covers` (id, x, y) and return what it wrote.
     fn frame(placer: &mut CoverPlacer, screen: (u16, u16), covers: &[(u32, u16, u16)]) -> Vec<u8> {
         placer.begin_frame(screen);
         for &(id, x, y) in covers {
@@ -403,7 +317,6 @@ mod tests {
             )
         );
         assert_eq!(payload, &base64(&png(300)));
-        // Cursor saved, moved to the 1-based cell, and restored.
         let text = String::from_utf8_lossy(&out);
         assert!(text.starts_with("\x1b7\x1b[6;4H\x1b_Ga=T"), "{text:?}");
         assert!(text.ends_with("\x1b\\\x1b8"), "{text:?}");
@@ -438,7 +351,6 @@ mod tests {
     fn a_moved_cover_is_placed_again_without_resending_its_pixels() {
         let mut placer = CoverPlacer::new();
         frame(&mut placer, (100, 40), &[(1000, 0, 1)]);
-        // The grid scrolls: the same cover is now 20 columns to the left.
         let out = frame(&mut placer, (100, 40), &[(1000, 20, 1)]);
         let controls = controls(&out);
         assert_eq!(controls.len(), 2, "{controls:?}");
@@ -446,7 +358,6 @@ mod tests {
             controls[0],
             format!("a=p,i=1000,p={},c=28,r=8,C=1,q=2", (1u32 << 16 | 20) + 1)
         );
-        // The old placement goes only after the new one exists.
         assert_eq!(
             controls[1],
             format!("a=d,d=i,i=1000,p={},q=2", (1u32 << 16) + 1)
@@ -472,10 +383,8 @@ mod tests {
         frame(&mut placer, (100, 40), &[(1000, 0, 1), (1001, 20, 1)]);
         let left = controls(&frame(&mut placer, (100, 40), &[]));
         assert_eq!(left.len(), 2);
-        // Lowercase `d=i`: placements only, the image data stays.
         assert!(left.iter().all(|c| c.starts_with("a=d,d=i,")), "{left:?}");
         assert!(frame(&mut placer, (100, 40), &[]).is_empty());
-        // Coming back places them again with no transfer.
         let back = frame(&mut placer, (100, 40), &[(1000, 0, 1), (1001, 20, 1)]);
         let returned = controls(&back);
         assert_eq!(returned.len(), 2);
@@ -508,15 +417,12 @@ mod tests {
         frame(&mut placer, (100, 40), &[(1000, 0, 1), (1001, 20, 1)]);
         let out = frame(&mut placer, (120, 50), &[(1000, 0, 1)]);
         let controls = controls(&out);
-        // Both stored images are deleted (whatever the terminal kept), then
-        // the one still shown is sent whole again.
         let deletes = controls
             .iter()
             .filter(|c| c.starts_with("a=d,d=I,"))
             .count();
         assert_eq!(deletes, 2, "{controls:?}");
         assert!(controls.iter().any(|c| c.starts_with("a=T,f=100,i=1000,")));
-        // Later frames at the new size are quiet again.
         assert!(frame(&mut placer, (120, 50), &[(1000, 0, 1)]).is_empty());
     }
 
@@ -534,10 +440,7 @@ mod tests {
         placer.forget(1000);
         let controls = controls(&take(&mut placer));
         assert_eq!(controls, ["a=d,d=I,i=1000,q=2"]);
-        // The next frame no longer deletes the placement (it is already gone)
-        // and, wanting 1001 only, writes nothing.
         assert!(frame(&mut placer, (100, 40), &[(1001, 20, 1)]).is_empty());
-        // Forgetting something the terminal never got writes nothing.
         placer.forget(1000);
         placer.forget(4242);
         assert!(take(&mut placer).is_empty());
@@ -560,8 +463,6 @@ mod tests {
         take(&mut placer);
         placer.reset();
         assert!(take(&mut placer).is_empty());
-        // After a reset the placer sends the cover again rather than placing
-        // an image the new terminal does not hold.
         let out = frame(&mut placer, (100, 40), &[(1000, 0, 1)]);
         assert!(controls(&out)[0].starts_with("a=T,f=100,"));
     }
@@ -587,7 +488,6 @@ mod tests {
         );
         assert!(!String::from_utf8_lossy(&out).contains("d=A"));
         assert!(!String::from_utf8_lossy(&out).contains(&format!("i={unsent},")));
-        // Nothing was left behind for a second cleanup to find.
         assert!(placer.cleanup().is_empty());
     }
 
@@ -596,8 +496,6 @@ mod tests {
         let mut placer = CoverPlacer::new();
         frame(&mut placer, (100, 40), &[(1000, 0, 1)]);
         placer.forget(1000);
-        // The image is no longer in `sent`, so only the pending command can
-        // remove the terminal's copy.
         let out = placer.cleanup();
         assert_eq!(
             String::from_utf8_lossy(&out),
@@ -621,7 +519,6 @@ mod tests {
             let more = if index == last { "m=0" } else { "m=1" };
             assert!(control.ends_with(more), "{control}");
             if index > 0 {
-                // Later chunks carry only the quiet and more keys.
                 assert_eq!(control, &format!("q=2,{more}"));
             }
         }
