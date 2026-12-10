@@ -12,7 +12,7 @@
 # `git clone https://aur.archlinux.org/utui.git && cd utui && makepkg -si`.
 
 pkgname=utui
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc="A blazing-fast terminal YouTube browser built in Rust"
 arch=('x86_64')
