@@ -9,11 +9,8 @@ pub const CHECK_INTERVAL_SECS: i64 = 24 * 60 * 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Update {
-
     pub current: String,
-
     pub latest: String,
-
     pub url: String,
 }
 
