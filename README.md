@@ -64,7 +64,7 @@ UTUI_BLOCK_ART=1 utui
 | `ffmpeg` | Downloads |
 | clipboard tool | Optional (`y` to copy URL) |
 
-Rust 1.86+ to build.
+Rust 1.86+ and Cargo to build. The installer checks the compiler version and builds with the committed `Cargo.lock`.
 
 ---
 
@@ -72,7 +72,7 @@ Rust 1.86+ to build.
 
 ### Recommended: inspect, then install
 
-The installer is a shell script that downloads the source archive and builds Utui locally with Cargo. Review it before running it:
+The installer downloads the source archive for the latest published GitHub release and builds Utui locally with Cargo. It checks the Rust version, uses the committed lockfile, and does not upgrade your system. Review it before running it:
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/Bell09/utui/master/install.sh
@@ -80,11 +80,11 @@ less install.sh
 sh install.sh
 ```
 
-Make sure Rust/Cargo is installed first. The installer may offer to install missing runtime tools through your system package manager.
+Make sure Rust 1.86+ and Cargo are installed first. If runtime tools are missing, the installer can offer to install them on an interactive run. It will not change system packages during a non-interactive run.
 
 ### Quick install
 
-If you have reviewed and trust the installer, you can run it directly:
+If you have reviewed and trust the installer, you can run it directly. It installs the latest published release, not the moving `master` branch:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Bell09/utui/master/install.sh | sh
