@@ -258,9 +258,7 @@ impl TextInput {
 #[derive(Debug)]
 pub enum Overlay {
     Search(TextInput),
-    Quality {
-        index: usize,
-    },
+    Quality { index: usize },
     Help,
     Update(Update),
 }
