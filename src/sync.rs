@@ -158,7 +158,6 @@ fn unix_now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-
 #[derive(Debug)]
 enum Access {
     SignedOut,
@@ -485,7 +484,6 @@ fn failure_reason(stderr: &str) -> String {
         )
 }
 
-
 #[derive(Clone)]
 struct WebClient {
     key: String,
@@ -688,7 +686,6 @@ fn quoted_value<'a>(body: &'a str, name: &str, valid: impl Fn(&str) -> bool) -> 
     }
     None
 }
-
 
 enum Doc {
     Object(Vec<(String, Doc)>),
@@ -1082,7 +1079,6 @@ mod tests {
         assert!(!path.exists());
     }
 
-
     #[cfg(unix)]
     fn fake_yt_dlp(root: &Path, body: &str) -> (PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
@@ -1175,7 +1171,6 @@ mod tests {
             .contains("took longer than"));
         assert!(!jar_dir.exists());
     }
-
 
     fn serve(
         listener: TcpListener,
