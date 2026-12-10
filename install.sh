@@ -90,27 +90,27 @@ detect_packages() {
     if command -v pacman >/dev/null 2>&1; then
         PM=pacman
         BUILD_PACKAGES="base-devel rust"
-        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg kitty"
+        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
     elif command -v apt-get >/dev/null 2>&1; then
         PM=apt
         BUILD_PACKAGES="build-essential cargo rustc"
-        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg kitty"
+        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
     elif command -v dnf >/dev/null 2>&1; then
         PM=dnf
         BUILD_PACKAGES="gcc gcc-c++ make cargo rust"
-        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg kitty"
+        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
     elif command -v zypper >/dev/null 2>&1; then
         PM=zypper
         BUILD_PACKAGES="gcc gcc-c++ make cargo rust"
-        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg kitty"
+        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
     elif command -v apk >/dev/null 2>&1; then
         PM=apk
         BUILD_PACKAGES="build-base cargo rust"
-        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg kitty"
+        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
     elif command -v xbps-install >/dev/null 2>&1; then
         PM=xbps
         BUILD_PACKAGES="base-devel cargo rust"
-        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg kitty"
+        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
     fi
 }
 
