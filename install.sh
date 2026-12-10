@@ -139,7 +139,7 @@ install_packages() {
 
 # Check essential download/build tools plus the runtime tools utui uses.
 missing=""
-for tool in curl tar cargo rustc yt-dlp mpv ffmpeg kitty; do
+for tool in curl tar cargo rustc yt-dlp mpv ffmpeg; do
     command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
 done
 
@@ -179,7 +179,6 @@ if [ -n "$missing" ]; then
             yt-dlp) packages="$packages yt-dlp" ;;
             mpv) packages="$packages mpv" ;;
             ffmpeg) packages="$packages ffmpeg" ;;
-            kitty) packages="$packages kitty" ;;
         esac
     done
     # Remove duplicate package names before invoking the package manager.
