@@ -1,21 +1,13 @@
-# Security Policy
+# Security
 
-## Supported Versions
+## Supported versions
 
-Security updates are provided for the latest release of Utui.
+Security fixes are made for the latest release. Older releases may not receive fixes, so please update before reporting an issue.
 
-| Version | Supported |
-| ------- | --------- |
-| Latest release | :white_check_mark: |
-| Older releases | :x: |
+## Report a vulnerability
 
-## Reporting a Vulnerability
+Please report security vulnerabilities privately through [GitHub Security Advisories](https://github.com/Bell09/utui/security/advisories/new), not in a public issue.
 
-Please do not report security vulnerabilities through public issues.
+Include the affected version, what you were doing, and steps to reproduce the problem. I maintain Utui independently and will review reports as soon as I can.
 
-Report vulnerabilities privately through
-[GitHub Security Advisories](https://github.com/Bell09/utui/security/advisories/new).
-
-Include the affected version, steps to reproduce the issue, and the potential impact.
-
-I will review reported vulnerabilities and provide updates when possible.
+Thank you for helping keep Utui safe.

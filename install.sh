@@ -90,27 +90,27 @@ detect_packages() {
     if command -v pacman >/dev/null 2>&1; then
         PM=pacman
         BUILD_PACKAGES="base-devel rust"
-        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg kitty"
+        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
     elif command -v apt-get >/dev/null 2>&1; then
         PM=apt
         BUILD_PACKAGES="build-essential cargo rustc"
-        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg kitty"
+        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
     elif command -v dnf >/dev/null 2>&1; then
         PM=dnf
         BUILD_PACKAGES="gcc gcc-c++ make cargo rust"
-        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg kitty"
+        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
     elif command -v zypper >/dev/null 2>&1; then
         PM=zypper
         BUILD_PACKAGES="gcc gcc-c++ make cargo rust"
-        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg kitty"
+        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
     elif command -v apk >/dev/null 2>&1; then
         PM=apk
         BUILD_PACKAGES="build-base cargo rust"
-        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg kitty"
+        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
     elif command -v xbps-install >/dev/null 2>&1; then
         PM=xbps
         BUILD_PACKAGES="base-devel cargo rust"
-        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg kitty"
+        RUNTIME_PACKAGES="curl tar yt-dlp mpv ffmpeg"
     fi
 }
 
@@ -139,7 +139,7 @@ install_packages() {
 
 # Check essential download/build tools plus the runtime tools utui uses.
 missing=""
-for tool in curl tar cargo rustc yt-dlp mpv ffmpeg kitty; do
+for tool in curl tar cargo rustc yt-dlp mpv ffmpeg; do
     command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
 done
 
@@ -179,7 +179,6 @@ if [ -n "$missing" ]; then
             yt-dlp) packages="$packages yt-dlp" ;;
             mpv) packages="$packages mpv" ;;
             ffmpeg) packages="$packages ffmpeg" ;;
-            kitty) packages="$packages kitty" ;;
         esac
     done
     # Remove duplicate package names before invoking the package manager.
