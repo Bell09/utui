@@ -85,6 +85,8 @@ pub struct Config {
     pub player: String,
     pub video_args: Vec<String>,
     pub audio_args: Vec<String>,
+    /// Cap video playback at this height in pixels; `0` means best available.
+    pub playback_height: u32,
     pub results: usize,
     pub download_dir: PathBuf,
     pub cookies_browser: Option<String>,
@@ -110,6 +112,7 @@ impl Default for Config {
                 "--no-video".to_string(),
                 "--ytdl-format=bestaudio/best".to_string(),
             ],
+            playback_height: 480,
             results: 50,
             download_dir,
             cookies_browser: None,
@@ -151,6 +154,9 @@ impl Config {
 
     pub fn normalize(&mut self) {
         self.results = self.results.clamp(1, 500);
+        if self.playback_height > 0 {
+            self.playback_height = self.playback_height.clamp(144, 4320);
+        }
         if self.player.trim().is_empty() {
             self.player = "mpv".to_string();
         }
@@ -185,6 +191,10 @@ fn annotate(body: &str) -> String {
         (
             "audio_args =",
             "# Extra arguments passed to the player for audio-only playback.",
+        ),
+        (
+            "playback_height =",
+            "# Cap video playback at this height in pixels (0 = best available).",
         ),
         ("results =", "# Entries to request from yt-dlp (1-500)."),
         (
@@ -241,6 +251,23 @@ mod tests {
         assert_eq!(config.player, "mpv");
         assert_eq!(config.results, 500);
         assert!(config.cookies_browser.is_none());
+    }
+
+    #[test]
+    fn playback_height_keeps_zero_or_clamps_to_a_sane_range() {
+        let mut config = Config {
+            playback_height: 10,
+            ..Config::default()
+        };
+        config.normalize();
+        assert_eq!(config.playback_height, 144);
+
+        let mut config = Config {
+            playback_height: 0,
+            ..Config::default()
+        };
+        config.normalize();
+        assert_eq!(config.playback_height, 0);
     }
 
     #[test]

@@ -19,6 +19,7 @@ use config::Config;
 use crossterm::event::{self, Event};
 use serde::Serialize;
 use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -469,6 +470,116 @@ fn suspend_tui() {
     ratatui::restore();
 }
 
+/// Append one `key=value` pair to a comma-separated mpv option, creating the
+/// option when it is absent and leaving an existing pair alone. mpv accepts
+/// both `--name=value` and a separate value argument; extend whichever the
+/// user configured.
+fn add_comma_option(args: &mut Vec<String>, name: &str, key: &str, value: &str) {
+    let pair = format!("{key}={value}");
+    let prefix = format!("{name}=");
+    let has_key = |existing: &str| existing.contains(&format!("{key}="));
+    if let Some(existing) = args.iter_mut().find(|arg| arg.starts_with(&prefix)) {
+        if !has_key(existing) {
+            existing.push(',');
+            existing.push_str(&pair);
+        }
+        return;
+    }
+    if let Some(index) = args.iter().position(|arg| arg == name) {
+        if let Some(existing) = args.get_mut(index + 1) {
+            if !has_key(existing) {
+                existing.push(',');
+                existing.push_str(&pair);
+            }
+            return;
+        }
+    }
+    args.push(format!("{prefix}{pair}"));
+}
+
+/// Hand mpv's yt-dlp hook the same browser cookies the rest of utui uses.
+/// Without them, mpv extracts anonymously and YouTube answers with "Sign in
+/// to confirm you're not a bot", so a configured browser would still fail to
+/// play.
+fn forward_cookies(args: &mut Vec<String>, browser: &str) {
+    add_comma_option(args, "--ytdl-raw-options", "cookies-from-browser", browser);
+}
+
+/// mpv resolves `yt-dlp` from PATH, which can be a stale distro build even
+/// when a newer user install exists. Prefer an explicit override, then the
+/// conventional per-user bin directory, then PATH.
+fn find_ytdlp() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("UTUI_YTDLP") {
+        let path = PathBuf::from(path);
+        if is_executable(&path) {
+            return Some(path);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let path = PathBuf::from(home).join(".local/bin/yt-dlp");
+        if is_executable(&path) {
+            return Some(path);
+        }
+    }
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join("yt-dlp"))
+        .find(|path| is_executable(path))
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn player_is_mpv(player: &str) -> bool {
+    Path::new(player)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "mpv")
+}
+
+/// Point mpv's ytdl hook at the binary utui would use, so playback does not
+/// depend on how the launcher ordered PATH.
+fn pin_ytdlp(args: &mut Vec<String>, path: &Path) {
+    add_comma_option(
+        args,
+        "--script-opts",
+        "ytdl_hook-ytdl_path",
+        &path.display().to_string(),
+    );
+}
+
+/// Force the player's video selector to the configured height cap by
+/// replacing any `--ytdl-format` already in the arguments. `0` means the
+/// user's own format choice is left alone.
+fn cap_video_height(args: &mut Vec<String>, height: u32) {
+    if height == 0 {
+        return;
+    }
+    let format = video_format(Some(height));
+    let prefix = "--ytdl-format=";
+    if let Some(existing) = args.iter_mut().find(|arg| arg.starts_with(prefix)) {
+        *existing = format!("{prefix}{format}");
+        return;
+    }
+    if let Some(index) = args.iter().position(|arg| arg == "--ytdl-format") {
+        if let Some(value) = args.get_mut(index + 1) {
+            *value = format;
+            return;
+        }
+    }
+    args.push(format!("{prefix}{format}"));
+}
+
 fn player_args(config: &Config, videos: &[yt::Video], audio: bool) -> Vec<String> {
     let base = if audio {
         &config.audio_args
@@ -476,6 +587,22 @@ fn player_args(config: &Config, videos: &[yt::Video], audio: bool) -> Vec<String
         &config.video_args
     };
     let mut args: Vec<String> = base.to_vec();
+    if !audio {
+        cap_video_height(&mut args, config.playback_height);
+    }
+    if let Some(browser) = config
+        .cookies_browser
+        .as_deref()
+        .map(str::trim)
+        .filter(|browser| !browser.is_empty())
+    {
+        forward_cookies(&mut args, browser);
+    }
+    if player_is_mpv(&config.player) {
+        if let Some(ytdlp) = find_ytdlp() {
+            pin_ytdlp(&mut args, &ytdlp);
+        }
+    }
     match videos {
         [] => {}
         [single] => {
@@ -642,9 +769,13 @@ async fn run_download(
 
 #[cfg(test)]
 mod tests {
-    use super::{panic_cleanup, player_args, video_format};
+    use super::{
+        cap_video_height, forward_cookies, panic_cleanup, pin_ytdlp, player_args, player_is_mpv,
+        video_format,
+    };
     use crate::config::{Config, Paths};
     use crate::yt::Video;
+    use std::path::Path;
 
     #[test]
     fn panic_cleanup_keeps_the_cover_cache() {
@@ -721,5 +852,140 @@ mod tests {
         let config = Config::default();
         let args = player_args(&config, &[video("a"), video("b")], true);
         assert_eq!(&args[..config.audio_args.len()], &config.audio_args);
+    }
+
+    #[test]
+    fn configured_cookies_reach_mpv() {
+        let mut config = Config::default();
+        assert!(!player_args(&config, &[video("a")], false)
+            .iter()
+            .any(|arg| arg.contains("cookies-from-browser")));
+
+        config.cookies_browser = Some("firefox".into());
+        let args = player_args(&config, &[video("a")], false);
+        assert!(args
+            .iter()
+            .any(|arg| arg == "--ytdl-raw-options=cookies-from-browser=firefox"));
+
+        // Audio playback needs the cookies just as much as video.
+        let args = player_args(&config, &[video("a")], true);
+        assert!(args
+            .iter()
+            .any(|arg| arg == "--ytdl-raw-options=cookies-from-browser=firefox"));
+    }
+
+    #[test]
+    fn cookies_merge_into_existing_ytdl_options() {
+        let mut args = vec![
+            "--ytdl-raw-options=write-subs=yes".to_string(),
+            "--no-terminal".to_string(),
+        ];
+        forward_cookies(&mut args, "chrome");
+        assert_eq!(
+            args,
+            [
+                "--ytdl-raw-options=write-subs=yes,cookies-from-browser=chrome",
+                "--no-terminal"
+            ]
+        );
+
+        // A separate-value `--ytdl-raw-options` gets the same treatment.
+        let mut args = vec![
+            "--ytdl-raw-options".to_string(),
+            "write-subs=yes".to_string(),
+        ];
+        forward_cookies(&mut args, "firefox");
+        assert_eq!(
+            args,
+            [
+                "--ytdl-raw-options",
+                "write-subs=yes,cookies-from-browser=firefox"
+            ]
+        );
+    }
+
+    #[test]
+    fn cookies_are_never_added_twice() {
+        let mut args =
+            vec!["--ytdl-raw-options=cookies-from-browser=brave,write-subs=yes".to_string()];
+        forward_cookies(&mut args, "firefox");
+        assert_eq!(
+            args,
+            ["--ytdl-raw-options=cookies-from-browser=brave,write-subs=yes"]
+        );
+    }
+
+    #[test]
+    fn mpv_is_pinned_to_a_resolved_ytdlp() {
+        let mut args = vec!["--no-terminal".to_string()];
+        pin_ytdlp(&mut args, Path::new("/home/me/.local/bin/yt-dlp"));
+        assert_eq!(
+            args,
+            [
+                "--no-terminal",
+                "--script-opts=ytdl_hook-ytdl_path=/home/me/.local/bin/yt-dlp"
+            ]
+        );
+
+        // Existing script options are extended in place, and a second pin is
+        // a no-op.
+        let mut args = vec!["--script-opts=osc-visibility=always".to_string()];
+        pin_ytdlp(&mut args, Path::new("/opt/yt-dlp"));
+        pin_ytdlp(&mut args, Path::new("/opt/yt-dlp"));
+        assert_eq!(
+            args,
+            ["--script-opts=osc-visibility=always,ytdl_hook-ytdl_path=/opt/yt-dlp"]
+        );
+    }
+
+    #[test]
+    fn only_mpv_gets_mpv_script_options() {
+        assert!(player_is_mpv("mpv"));
+        assert!(player_is_mpv("/usr/bin/mpv"));
+        assert!(!player_is_mpv("vlc"));
+        assert!(!player_is_mpv("mpvpaper"));
+    }
+
+    #[test]
+    fn video_playback_is_capped_at_the_configured_height() {
+        let config = Config::default();
+        let args = player_args(&config, &[video("a")], false);
+        let formats: Vec<&str> = args
+            .iter()
+            .filter(|arg| arg.starts_with("--ytdl-format"))
+            .map(String::as_str)
+            .collect();
+        // The default `--ytdl-format` in video_args is replaced, not kept
+        // alongside the cap.
+        assert_eq!(
+            formats,
+            ["--ytdl-format=bv*[height<=480]+ba/b[height<=480]"]
+        );
+    }
+
+    #[test]
+    fn height_zero_keeps_the_users_format() {
+        let config = Config {
+            playback_height: 0,
+            ..Config::default()
+        };
+        let args = player_args(&config, &[video("a")], false);
+        assert!(args
+            .iter()
+            .any(|arg| arg == "--ytdl-format=bestvideo*+bestaudio/best"));
+    }
+
+    #[test]
+    fn a_separate_format_argument_is_replaced_in_place() {
+        let mut args = vec!["--ytdl-format".to_string(), "best".to_string()];
+        cap_video_height(&mut args, 480);
+        assert_eq!(
+            args,
+            ["--ytdl-format", "bv*[height<=480]+ba/b[height<=480]"]
+        );
+
+        let mut args = vec!["--ytdl-format=best".to_string()];
+        cap_video_height(&mut args, 360);
+        assert_eq!(args, ["--ytdl-format=bv*[height<=360]+ba/b[height<=360]"]);
     }
 }
