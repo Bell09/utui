@@ -67,7 +67,7 @@ fn install_panic_hook() {
 #[command(
     name = "utui",
     version,
-    about = "A blazing-fast terminal YouTube browser",
+    about = "An elegant, minimalist YouTube experience for the terminal",
     long_about = "Browse YouTube and anything yt-dlp supports from a native Rust TUI.\n\
                   Playback uses mpv, downloads use yt-dlp, and cookie-backed feeds are opt-in.\n\
                   Run `utui setup` to configure YouTube sign-in."
