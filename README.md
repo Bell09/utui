@@ -215,13 +215,6 @@ Run `utui setup` for interactive cookie configuration.
 
 ---
 
-## Updates
-
-Utui asks GitHub Releases for the latest version at most once a day
-(`update_check = true`). When a newer release exists, a small popup shows the
-running and latest version: `U` opens the release page, `Esc` dismisses it.
-Network errors are silent and the check never blocks the UI. Utui never
-downloads or replaces its own binary; `install.sh` does that when you choose.
 
 ---
 
