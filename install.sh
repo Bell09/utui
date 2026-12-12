@@ -202,6 +202,9 @@ else
 fi
 
 echo "Installed $TARGET"
+if INSTALLED_VERSION=$("$TARGET" --version 2>/dev/null); then
+    echo "Running: $INSTALLED_VERSION"
+fi
 case ":$PATH:" in
     *":$INSTALL_DIR:"*) ;;
     *) echo "Add $INSTALL_DIR to PATH to run it by name." ;;
