@@ -1,6 +1,6 @@
 [package]
 name = "utui"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 rust-version = "1.86"
 description = "An elegant, minimalist YouTube experience for the terminal"
