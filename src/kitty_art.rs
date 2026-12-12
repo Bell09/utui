@@ -139,17 +139,6 @@ impl CoverPlacer {
         }
     }
 
-    pub fn reset(&mut self) {
-        let had_images = !self.sent.is_empty();
-        self.sent.clear();
-        self.placed.clear();
-        self.wanted.clear();
-        self.screen = None;
-        if had_images {
-            self.publish_cleanup();
-        }
-    }
-
     pub fn ever_sent(&self) -> bool {
         self.ever_sent
     }
@@ -454,17 +443,6 @@ mod tests {
         take(&mut placer);
         let out = frame(&mut placer, (100, 40), &[(1000, 0, 1)]);
         assert!(controls(&out)[0].starts_with("a=T,f=100,i=1000,"));
-    }
-
-    #[test]
-    fn reset_forgets_the_terminal_without_writing_commands() {
-        let mut placer = CoverPlacer::new();
-        frame(&mut placer, (100, 40), &[(1000, 0, 1)]);
-        take(&mut placer);
-        placer.reset();
-        assert!(take(&mut placer).is_empty());
-        let out = frame(&mut placer, (100, 40), &[(1000, 0, 1)]);
-        assert!(controls(&out)[0].starts_with("a=T,f=100,"));
     }
 
     #[test]

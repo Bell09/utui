@@ -20,7 +20,7 @@ use crossterm::event::{self, Event};
 use serde::Serialize;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use store::Store;
@@ -309,22 +309,26 @@ async fn run_tui(app: &mut App) -> Result<()> {
             if let Some(effect) = app.take_effect() {
                 match effect {
                     Effect::Play { videos, audio } => {
-                        suspend_tui();
-                        let outcome = play_media(&app.config, &videos, audio);
-                        terminal = ratatui::init();
-                        terminal.clear()?;
-                        app.kitty_covers.reset();
-                        match outcome {
-                            Ok(()) => {
-                                let message = if videos.len() == 1 {
-                                    format!("Finished · {}", videos[0].title)
-                                } else {
-                                    format!("Finished · {} queued videos", videos.len())
-                                };
-                                app.toast_info(message);
-                            }
-                            Err(error) => app.toast_error(error.to_string()),
-                        }
+                        let config = app.config.clone();
+                        let tx = tx.clone();
+                        let title = if videos.len() == 1 {
+                            videos[0].title.clone()
+                        } else {
+                            format!("{} queued videos", videos.len())
+                        };
+                        // The player runs in the background so the feed stays
+                        // browsable. Its output is captured instead of being
+                        // written over the TUI.
+                        app.toast_info(format!("Playing · {title}"));
+                        tokio::spawn(async move {
+                            let outcome = play_media(&config, &videos, audio).await;
+                            let ok = outcome.is_ok();
+                            let message = match outcome {
+                                Ok(()) => format!("Finished · {title}"),
+                                Err(error) => format!("{title}: {error}"),
+                            };
+                            let _ = tx.send(Msg::PlaybackDone { ok, message });
+                        });
                     }
                     Effect::Download {
                         job_id,
@@ -464,10 +468,6 @@ fn handle_paste(app: &mut App, text: &str) {
     if let Some(app::Overlay::Search(input)) = app.overlay.as_mut() {
         input.insert_str(text);
     }
-}
-
-fn suspend_tui() {
-    ratatui::restore();
 }
 
 /// Append one `key=value` pair to a comma-separated mpv option, creating the
@@ -618,17 +618,32 @@ fn player_args(config: &Config, videos: &[yt::Video], audio: bool) -> Vec<String
     args
 }
 
-fn play_media(config: &Config, videos: &[yt::Video], audio: bool) -> Result<()> {
+async fn play_media(config: &Config, videos: &[yt::Video], audio: bool) -> Result<()> {
     if videos.is_empty() {
         bail!("nothing to play");
     }
-    let mut command = StdCommand::new(&config.player);
-    command.args(player_args(config, videos, audio));
-    let status = command
-        .status()
+    let mut command = Command::new(&config.player);
+    command
+        .args(player_args(config, videos, audio))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let output = command
+        .output()
+        .await
         .with_context(|| format!("could not launch player {}", config.player))?;
-    if !status.success() {
-        bail!("{} exited with {status}", config.player);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let last = stderr
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .map(str::trim)
+            .unwrap_or("");
+        if last.is_empty() {
+            bail!("{} exited with {}", config.player, output.status);
+        }
+        bail!("{} exited with {}: {last}", config.player, output.status);
     }
     Ok(())
 }

@@ -311,6 +311,10 @@ pub enum Msg {
         ok: bool,
         message: String,
     },
+    PlaybackDone {
+        ok: bool,
+        message: String,
+    },
     Cover {
         id: String,
         result: Result<crate::thumb::CardImage, String>,
@@ -1705,6 +1709,13 @@ impl App {
             }
             Msg::DownloadProgress { id, percent } => self.update_download_percent(id, percent),
             Msg::DownloadDone { id, ok, message } => self.finish_download(id, ok, message),
+            Msg::PlaybackDone { ok, message } => {
+                if ok {
+                    self.toast_info(message);
+                } else {
+                    self.toast_error(message);
+                }
+            }
             Msg::Cover { id, result } => match result {
                 Ok(card) => {
                     let dropped = match card {
@@ -2074,6 +2085,26 @@ mod tests {
                 ..Video::default()
             })
             .collect()
+    }
+
+    #[test]
+    fn playback_done_reports_success_and_failure_as_toasts() {
+        let mut app = app();
+        app.handle_msg(Msg::PlaybackDone {
+            ok: true,
+            message: "Finished · Video 0".into(),
+        });
+        let toast = app.toast.as_ref().expect("a toast is shown");
+        assert_eq!(toast.kind, ToastKind::Info);
+        assert_eq!(toast.text, "Finished · Video 0");
+
+        app.handle_msg(Msg::PlaybackDone {
+            ok: false,
+            message: "Video 0: player exited".into(),
+        });
+        let toast = app.toast.as_ref().expect("a toast is shown");
+        assert_eq!(toast.kind, ToastKind::Error);
+        assert_eq!(toast.text, "Video 0: player exited");
     }
 
     #[test]
