@@ -113,7 +113,7 @@ impl Default for Config {
                 "--ytdl-format=bestaudio/best".to_string(),
             ],
             playback_height: 480,
-            results: 68,
+            results: 72,
             download_dir,
             cookies_browser: None,
             account_sync: true,
@@ -240,8 +240,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_results_are_68_cards() {
-        assert_eq!(Config::default().results, 68);
+    fn default_results_are_72_cards() {
+        assert_eq!(Config::default().results, 72);
     }
 
     #[test]

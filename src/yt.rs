@@ -89,7 +89,7 @@ impl FetchSpec {
             id,
             url: url.into(),
             label: label.into(),
-            limit: 68,
+            limit: 72,
             page: 1,
             cookies_browser: None,
             requires_auth: false,
@@ -501,16 +501,17 @@ fn parse_video(
                 .and_then(video_id_from_url)
         })?;
 
+    // YouTube hides unavailable and private playlist entries by returning
+    // them with no title. Keep the card with a readable placeholder instead
+    // of dropping the video.
     let title = value
         .get("title")
         .and_then(Value::as_str)
         .or_else(|| value.get("fulltitle").and_then(Value::as_str))
-        .unwrap_or("")
-        .trim()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or("[Private video]")
         .to_string();
-    if title.is_empty() {
-        return None;
-    }
 
     let url = value
         .get("webpage_url")
@@ -974,7 +975,7 @@ mod tests {
             ]
         });
         let items = extract_items(&root, 50);
-        assert_eq!(items.len(), 1);
+        assert_eq!(items.len(), 2, "the untitled card is kept");
         assert_eq!(items[0].duration, Some(62));
         assert_eq!(items[0].view_count, Some(1200));
         assert_eq!(
@@ -985,6 +986,28 @@ mod tests {
             items[0].thumbnail.as_deref(),
             Some("https://example.com/large.jpg")
         );
+        assert_eq!(items[1].id, "def456");
+        assert_eq!(items[1].title, "[Private video]");
+    }
+
+    #[test]
+    fn keeps_private_playlist_videos_that_have_no_title() {
+        let root = json!({
+            "title": "BACKSTREET ROOKIE ALL EPISODES",
+            "entries": [
+                {"id": "priv0000001", "title": null, "url": "https://www.youtube.com/watch?v=priv0000001"},
+                {"id": "priv0000002", "title": "   "},
+                {"id": "public00001", "title": "Public video"}
+            ]
+        });
+        let items = extract_items(&root, 10);
+        assert_eq!(items.len(), 3, "private entries must not be dropped");
+        assert_eq!(items[0].id, "priv0000001");
+        assert_eq!(items[0].title, "[Private video]");
+        assert_eq!(items[0].url, "https://www.youtube.com/watch?v=priv0000001");
+        assert_eq!(items[1].id, "priv0000002");
+        assert_eq!(items[1].title, "[Private video]");
+        assert_eq!(items[2].title, "Public video");
     }
 
     #[test]
@@ -1029,7 +1052,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("utui-yt-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut spec = FetchSpec::new(1, "https://www.youtube.com/playlist?list=WL", "Watch Later");
-        spec.limit = 68;
+        spec.limit = 72;
         spec.cache_dir = Some(root.clone());
         spec.cookies_browser = Some("firefox".into());
         let video = |id: &str| Video {

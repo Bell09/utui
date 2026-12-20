@@ -336,11 +336,12 @@ pub struct DownloadView {
     pub percent: u8,
 }
 
-/// Where a Watch Later card was removed from so a failed sync can put it
-/// back in place, plus the cache identity of the page it came from.
+/// Where a card was removed from so a failed sync can put it back in place,
+/// plus the cache identity of the page it came from.
 #[derive(Debug, Clone)]
-struct PendingWatchLaterRemoval {
+struct PendingCardRemoval {
     video_id: String,
+    like: bool,
     index: usize,
     source: String,
     limit: usize,
@@ -450,7 +451,7 @@ pub struct App {
     download_id: u64,
     pending_fetch: Option<FetchSpec>,
     pending_effect: Option<Effect>,
-    pending_watch_later_removal: Option<PendingWatchLaterRemoval>,
+    pending_removal: Option<PendingCardRemoval>,
     pending_covers: VecDeque<CoverRequest>,
     started: Instant,
     pub theme: Theme,
@@ -499,7 +500,7 @@ impl App {
             download_id: 0,
             pending_fetch: None,
             pending_effect: None,
-            pending_watch_later_removal: None,
+            pending_removal: None,
             pending_covers: VecDeque::new(),
             started: Instant::now(),
             theme,
@@ -1356,9 +1357,14 @@ impl App {
         let Some(video) = self.selected_video().cloned() else {
             return;
         };
-        let on = !self.store.is_liked(&video.id);
+        let on = !self.feed_is_liked_page() && !self.store.is_liked(&video.id);
         self.store.set_like(&video, on);
         let _ = self.persist();
+        if on {
+            self.clear_pending_removal(&video.id, true);
+        } else {
+            self.remove_card_from_feed(&video, true);
+        }
         self.dispatch_sync(
             &video,
             SyncAction::Like {
@@ -1379,9 +1385,9 @@ impl App {
         self.store.set_watch_later(&video, on);
         let _ = self.persist();
         if on {
-            self.clear_pending_watch_later_removal(&video.id);
+            self.clear_pending_removal(&video.id, false);
         } else {
-            self.remove_watch_later_card(&video);
+            self.remove_card_from_feed(&video, false);
         }
         self.dispatch_sync(
             &video,
@@ -1395,17 +1401,23 @@ impl App {
         );
     }
 
-    /// Drop a card from the Watch Later page as soon as it is removed, and
-    /// update the cached page so revisiting it does not bring the card back.
-    fn remove_watch_later_card(&mut self, video: &Video) {
-        if !self.feed_is_watch_later_page() {
+    /// Drop a card from the Watch Later or Liked page as soon as it is
+    /// removed, and update the cached page so revisiting it does not bring
+    /// the card back.
+    fn remove_card_from_feed(&mut self, video: &Video, like: bool) {
+        let on_target_page = if like {
+            self.feed_is_liked_page()
+        } else {
+            self.feed_is_watch_later_page()
+        };
+        if !on_target_page {
             return;
         }
         let Some(index) = self.feed.items.iter().position(|item| item.id == video.id) else {
             return;
         };
         self.feed.items.remove(index);
-        self.refresh_watch_later_meta();
+        self.refresh_removed_feed_meta(like);
         self.fix_selection_after_removal();
 
         let source = self.feed.source.clone();
@@ -1421,8 +1433,9 @@ impl App {
             &video.id,
         );
         if self.sync_enabled() {
-            self.pending_watch_later_removal = Some(PendingWatchLaterRemoval {
+            self.pending_removal = Some(PendingCardRemoval {
                 video_id: video.id.clone(),
+                like,
                 index,
                 source,
                 limit,
@@ -1432,7 +1445,7 @@ impl App {
         }
     }
 
-    fn refresh_watch_later_meta(&mut self) {
+    fn refresh_removed_feed_meta(&mut self, like: bool) {
         self.feed.subtitle = format!(
             "{}  ·  {} RESULTS{}",
             self.feed.kind.label(),
@@ -1449,6 +1462,8 @@ impl App {
                     "Page {} is empty — press `P` for the previous page.",
                     self.feed_page
                 )
+            } else if like {
+                "No liked videos.".to_string()
             } else {
                 "No videos in Watch Later.".to_string()
             })
@@ -1457,24 +1472,24 @@ impl App {
         };
     }
 
-    fn clear_pending_watch_later_removal(&mut self, video_id: &str) {
+    fn clear_pending_removal(&mut self, video_id: &str, like: bool) {
         if self
-            .pending_watch_later_removal
+            .pending_removal
             .as_ref()
-            .is_some_and(|pending| pending.video_id == video_id)
+            .is_some_and(|pending| pending.video_id == video_id && pending.like == like)
         {
-            self.pending_watch_later_removal = None;
+            self.pending_removal = None;
         }
     }
 
     /// Put a card back if YouTube rejected its removal. Returns true when a
     /// pending removal was consumed and the card is handled here.
-    fn restore_watch_later_card(&mut self, video: &Video) -> bool {
-        let Some(pending) = self.pending_watch_later_removal.take() else {
+    fn restore_removed_card(&mut self, video: &Video, like: bool) -> bool {
+        let Some(pending) = self.pending_removal.take() else {
             return false;
         };
-        if pending.video_id != video.id {
-            self.pending_watch_later_removal = Some(pending);
+        if pending.video_id != video.id || pending.like != like {
+            self.pending_removal = Some(pending);
             return false;
         }
         crate::yt::invalidate_cached_feed(
@@ -1484,14 +1499,17 @@ impl App {
             pending.page,
             pending.cookies_browser.as_deref(),
         );
-        if !self.feed_is_watch_later_page()
-            || self.feed.items.iter().any(|item| item.id == video.id)
-        {
+        let on_target_page = if like {
+            self.feed_is_liked_page()
+        } else {
+            self.feed_is_watch_later_page()
+        };
+        if !on_target_page || self.feed.items.iter().any(|item| item.id == video.id) {
             return true;
         }
         let index = pending.index.min(self.feed.items.len());
         self.feed.items.insert(index, video.clone());
-        self.refresh_watch_later_meta();
+        self.refresh_removed_feed_meta(like);
         self.fix_selection_after_removal();
         true
     }
@@ -1968,8 +1986,8 @@ impl App {
                     self.store.set_like(video, on);
                 } else {
                     self.store.set_watch_later(video, on);
-                    self.clear_pending_watch_later_removal(&video.id);
                 }
+                self.clear_pending_removal(&video.id, like);
                 let _ = self.persist();
                 let done = match (like, on) {
                     (true, true) => "Liked on YouTube",
@@ -1985,12 +2003,12 @@ impl App {
                     self.store.set_like(video, !on);
                 } else {
                     self.store.set_watch_later(video, !on);
-                    if on {
-                        self.clear_pending_watch_later_removal(&video.id);
-                    }
+                }
+                if on {
+                    self.clear_pending_removal(&video.id, like);
                 }
                 let _ = self.persist();
-                let restored = !like && !on && self.restore_watch_later_card(video);
+                let restored = !on && self.restore_removed_card(video, like);
                 if !restored && (self.feed_is_liked_page() || self.feed_is_watch_later_page()) {
                     self.refresh_after_sync(&video.id);
                 }
@@ -2220,7 +2238,7 @@ mod tests {
         assert_eq!(app.feed_page, 2);
         let spec = app.pending_fetch.take().expect("page-2 fetch queued");
         assert_eq!(spec.page, 2);
-        assert_eq!(spec.limit, 68);
+        assert_eq!(spec.limit, 72);
         assert!(!spec.bypass_cache);
         assert!(app.stack.is_empty(), "paging must not push history");
 
@@ -2230,7 +2248,7 @@ mod tests {
             result: Ok(FeedData {
                 title: "Watch later videos".into(),
                 source: "https://www.youtube.com/playlist?list=WL".into(),
-                items: videos(68),
+                items: videos(72),
                 fetched_at: 0,
             }),
         });
@@ -2241,7 +2259,7 @@ mod tests {
             "{}",
             app.feed.subtitle
         );
-        assert_eq!(app.feed.items.len(), 68);
+        assert_eq!(app.feed.items.len(), 72);
 
         app.page_feed(true);
         let spec = app.pending_fetch.take().expect("page-3 fetch queued");
@@ -2278,7 +2296,7 @@ mod tests {
             assert_eq!(app.feed_page, 2, "n must page on {view:?}");
             let spec = app.pending_fetch.take().expect("n queued a page-2 fetch");
             assert_eq!(spec.page, 2);
-            assert_eq!(spec.limit, 68);
+            assert_eq!(spec.limit, 72);
 
             app.loading = false;
             app.handle_key(key(KeyCode::Char('p')));
@@ -2551,6 +2569,114 @@ mod tests {
         assert_eq!(feed_ids(&app), ["v0", "v2"]);
         assert!(app.take_effect().is_none(), "nothing to sync");
         assert!(!app.store.is_watch_later("v1"));
+    }
+
+    fn liked_feed() -> Feed {
+        Feed {
+            title: "Liked videos".into(),
+            source: "https://www.youtube.com/playlist?list=LL".into(),
+            kind: FeedKind::Playlist,
+            subtitle: "PLAYLIST  ·  50 RESULTS".into(),
+            items: Vec::new(),
+            notice: None,
+            auth: true,
+            fetched_at: 0,
+        }
+    }
+
+    fn liked_page(count: usize) -> App {
+        let mut app = app();
+        app.view = View::Browse;
+        app.config.cookies_browser = Some("firefox".into());
+        app.feed = liked_feed();
+        app.feed.items = videos(count);
+        app.feed.subtitle = format!("PLAYLIST  ·  {count} RESULTS");
+        app.store.liked = videos(count);
+        app
+    }
+
+    #[test]
+    fn removing_a_liked_card_is_instant_and_survives_sync() {
+        let mut app = liked_page(3);
+        app.table_state.select(Some(1));
+        app.handle_key(key(KeyCode::Char('l')));
+
+        assert_eq!(feed_ids(&app), ["v0", "v2"], "card is gone immediately");
+        assert_eq!(app.table_state.selected(), Some(1));
+        assert_eq!(app.feed.subtitle, "PLAYLIST  ·  2 RESULTS");
+        assert!(!app.store.is_liked("v1"));
+        assert!(
+            app.pending_fetch.is_none(),
+            "removal must not wait for or trigger a refetch"
+        );
+        let Some(Effect::Sync { video, action }) = app.take_effect() else {
+            panic!("sync effect queued");
+        };
+        assert_eq!(video.id, "v1");
+        assert_eq!(
+            action,
+            SyncAction::Like {
+                video_id: "v1".into(),
+                on: false
+            }
+        );
+
+        app.handle_msg(Msg::SyncDone {
+            video: Box::new(video),
+            action,
+            ok: true,
+            message: "like off".into(),
+        });
+        assert_eq!(feed_ids(&app), ["v0", "v2"]);
+        assert!(app.pending_fetch.is_none(), "success does not refetch");
+        let toast = app.toast.as_ref().expect("success toast");
+        assert_eq!(toast.kind, ToastKind::Success);
+        assert_eq!(toast.text, "Like removed on YouTube");
+    }
+
+    #[test]
+    fn failed_liked_removal_puts_the_card_back() {
+        let mut app = liked_page(3);
+        app.table_state.select(Some(1));
+        app.handle_key(key(KeyCode::Char('l')));
+        assert_eq!(feed_ids(&app), ["v0", "v2"]);
+
+        let Some(Effect::Sync { video, action }) = app.take_effect() else {
+            panic!("sync effect queued");
+        };
+        app.handle_msg(Msg::SyncDone {
+            video: Box::new(video),
+            action,
+            ok: false,
+            message: "Video 1: YouTube rejected the like".into(),
+        });
+
+        assert_eq!(
+            feed_ids(&app),
+            ["v0", "v1", "v2"],
+            "the card returns in its original slot"
+        );
+        assert_eq!(app.feed.subtitle, "PLAYLIST  ·  3 RESULTS");
+        assert!(app.store.is_liked("v1"));
+        assert!(
+            app.pending_fetch.is_none(),
+            "rollback is local, not a refetch"
+        );
+        let toast = app.toast.as_ref().expect("error toast");
+        assert_eq!(toast.kind, ToastKind::Error);
+        assert!(toast.text.contains("YouTube rejected"));
+    }
+
+    #[test]
+    fn local_only_liked_removal_also_removes_the_card() {
+        let mut app = liked_page(3);
+        app.config.cookies_browser = None;
+        app.table_state.select(Some(1));
+        app.handle_key(key(KeyCode::Char('l')));
+
+        assert_eq!(feed_ids(&app), ["v0", "v2"]);
+        assert!(app.take_effect().is_none(), "nothing to sync");
+        assert!(!app.store.is_liked("v1"));
     }
 
     #[test]
