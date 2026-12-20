@@ -89,7 +89,7 @@ impl FetchSpec {
             id,
             url: url.into(),
             label: label.into(),
-            limit: 50,
+            limit: 68,
             page: 1,
             cookies_browser: None,
             requires_auth: false,
@@ -688,7 +688,7 @@ struct CachedFeedRef<'a> {
     data: &'a FeedData,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct CachedFeed {
     saved_at: i64,
     data: FeedData,
@@ -742,6 +742,71 @@ pub fn clear_cache(cache_dir: &Path) -> Result<()> {
             .with_context(|| format!("could not clear {}", path.display()))?;
     }
     Ok(())
+}
+
+fn cache_spec_for_feed(
+    cache_dir: &Path,
+    url: &str,
+    limit: usize,
+    page: usize,
+    cookies_browser: Option<&str>,
+) -> FetchSpec {
+    FetchSpec {
+        id: 0,
+        url: url.to_string(),
+        label: String::new(),
+        limit,
+        page,
+        cookies_browser: cookies_browser.map(str::to_string),
+        requires_auth: false,
+        cache_dir: Some(cache_dir.to_path_buf()),
+        cache_ttl_secs: 600,
+        bypass_cache: false,
+    }
+}
+
+/// Drop a removed video from the cached copy of a feed so revisiting it
+/// before the cache expires does not bring the card back.
+pub fn remove_cached_item(
+    cache_dir: &Path,
+    url: &str,
+    limit: usize,
+    page: usize,
+    cookies_browser: Option<&str>,
+    video_id: &str,
+) {
+    let spec = cache_spec_for_feed(cache_dir, url, limit, page, cookies_browser);
+    let Some(path) = cache_path(&spec) else {
+        return;
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    let Ok(mut cached) = serde_json::from_slice::<CachedFeed>(&bytes) else {
+        return;
+    };
+    let before = cached.data.items.len();
+    cached.data.items.retain(|item| item.id != video_id);
+    if cached.data.items.len() == before {
+        return;
+    }
+    if let Ok(body) = serde_json::to_vec(&cached) {
+        let _ = write_atomic(&path, body);
+    }
+}
+
+/// Forget a cached feed so the next visit refetches it from the source.
+pub fn invalidate_cached_feed(
+    cache_dir: &Path,
+    url: &str,
+    limit: usize,
+    page: usize,
+    cookies_browser: Option<&str>,
+) {
+    let spec = cache_spec_for_feed(cache_dir, url, limit, page, cookies_browser);
+    if let Some(path) = cache_path(&spec) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[cfg(test)]
@@ -957,5 +1022,49 @@ mod tests {
         assert_ne!(page1, page2, "pages must not share a cache file");
         spec.page = 1;
         assert_eq!(page1, cache_path(&spec), "page 1 key is stable");
+    }
+
+    #[test]
+    fn removes_an_item_from_a_cached_feed_and_can_invalidate_it() {
+        let root = std::env::temp_dir().join(format!("utui-yt-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut spec = FetchSpec::new(1, "https://www.youtube.com/playlist?list=WL", "Watch Later");
+        spec.limit = 68;
+        spec.cache_dir = Some(root.clone());
+        spec.cookies_browser = Some("firefox".into());
+        let video = |id: &str| Video {
+            id: id.to_string(),
+            ..Video::default()
+        };
+        let data = FeedData {
+            title: "Watch Later".into(),
+            source: spec.url.clone(),
+            items: vec![video("a"), video("b"), video("c")],
+            fetched_at: 42,
+        };
+        write_cache(&spec, &data);
+
+        remove_cached_item(
+            &root,
+            &spec.url,
+            spec.limit,
+            spec.page,
+            Some("firefox"),
+            "b",
+        );
+        let cached = read_cache(&spec).expect("feed is still cached");
+        assert_eq!(
+            cached
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "c"]
+        );
+        assert_eq!(cached.fetched_at, 42, "removal keeps the feed timestamp");
+
+        invalidate_cached_feed(&root, &spec.url, spec.limit, spec.page, Some("firefox"));
+        assert!(read_cache(&spec).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

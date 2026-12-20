@@ -113,7 +113,7 @@ impl Default for Config {
                 "--ytdl-format=bestaudio/best".to_string(),
             ],
             playback_height: 480,
-            results: 50,
+            results: 68,
             download_dir,
             cookies_browser: None,
             account_sync: true,
@@ -238,6 +238,11 @@ pub fn ensure_dir(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_results_are_68_cards() {
+        assert_eq!(Config::default().results, 68);
+    }
 
     #[test]
     fn normalizes_empty_values() {

@@ -373,7 +373,7 @@ async fn run_tui(app: &mut App) -> Result<()> {
                             };
                             let context = util::truncate(&video.title, 40);
                             let _ = tx.send(Msg::SyncDone {
-                                video_id: video.id.clone(),
+                                video: Box::new(video),
                                 action,
                                 ok,
                                 message: format!("{context}: {message}"),
