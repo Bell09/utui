@@ -240,16 +240,20 @@ fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
     let grid = card_grid_with(area, app.config.grid_columns);
     app.grid_columns = grid.columns;
     let total_rows = app.feed.items.len().div_ceil(grid.columns);
-    let visible_rows = usize::from((area.height / grid.row_stride).max(1));
     let selected = app
         .table_state
         .selected()
         .unwrap_or(0)
         .min(app.feed.items.len() - 1);
     let selected_row = selected / grid.columns;
-    let first_row = selected_row
-        .saturating_sub(visible_rows / 2)
-        .min(total_rows.saturating_sub(visible_rows));
+    let row_height = usize::from(grid.art_rows) + 2;
+    let stride = usize::from(grid.row_stride);
+    let total_height = (total_rows.saturating_sub(1)) * stride + row_height;
+    let viewport = usize::from(area.height);
+    let max_offset = total_height.saturating_sub(viewport);
+    let desired = (selected_row * stride + row_height / 2).saturating_sub(viewport / 2);
+    let offset = desired.min(max_offset);
+    let first_row = offset / stride;
 
     let page_offset = app.feed_page.saturating_sub(1) * app.config.results;
     let show_views = !app.feed_hides_view_counts();
@@ -261,10 +265,14 @@ fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
     {
         let view = &*app;
         for row in first_row..total_rows {
-            let y = area.y + ((row - first_row) * usize::from(grid.row_stride)) as u16;
-            if y >= area.bottom() {
+            let row_top = row * stride;
+            if row_top >= offset + viewport {
                 break;
             }
+            if row_top + row_height <= offset {
+                continue;
+            }
+            let y = area.y as isize + row_top as isize - offset as isize;
             for column in 0..grid.columns {
                 let index = row * grid.columns + column;
                 if index >= view.feed.items.len() {
@@ -276,8 +284,7 @@ fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
                 }
                 let video = &view.feed.items[index];
 
-                let art = Rect::new(x, y, grid.art_cols, grid.art_rows).intersection(area);
-                if !art.is_empty() {
+                if let Some(art) = clipped_rect(x, y, grid.art_cols, grid.art_rows, area) {
                     if video.is_unavailable() {
                         let label = "[ private ]";
                         let row =
@@ -291,7 +298,17 @@ fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
                         );
                     } else {
                         match view.covers.cover(&video.id) {
-                            Some(Cover::Blocks(image)) => draw_cover(frame, art, image),
+                            Some(Cover::Blocks(image)) => {
+                                draw_cover_at(
+                                    frame,
+                                    art,
+                                    x,
+                                    y,
+                                    grid.art_cols,
+                                    grid.art_rows,
+                                    image,
+                                );
+                            }
                             Some(Cover::Kitty(cover)) if view.kitty_art => {
                                 frame.render_widget(Clear, art);
                                 if show_art
@@ -303,27 +320,30 @@ fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
                             }
                             Some(Cover::Kitty(_)) => frame.render_widget(Clear, art),
                             None => {
-                                let mark = Rect::new(x, y, 1, 1).intersection(area);
-                                let glyph = if view.config.plain_glyphs { "?" } else { "▧" };
-                                frame.render_widget(
-                                    Paragraph::new(glyph)
-                                        .style(Style::default().fg(view.theme.muted)),
-                                    mark,
-                                );
+                                if let Some(mark) = clipped_rect(x, y, 1, 1, area) {
+                                    let glyph = if view.config.plain_glyphs { "?" } else { "▧" };
+                                    frame.render_widget(
+                                        Paragraph::new(glyph)
+                                            .style(Style::default().fg(view.theme.muted)),
+                                        mark,
+                                    );
+                                }
                             }
                         }
                     }
                 }
 
-                let title = Rect::new(x, y + grid.art_rows, grid.art_cols, 1).intersection(area);
-                if !title.is_empty() {
+                if let Some(title) =
+                    clipped_rect(x, y + grid.art_rows as isize, grid.art_cols, 1, area)
+                {
                     frame.render_widget(
                         Paragraph::new(card_title(view, video, index == selected, grid.art_cols)),
                         title,
                     );
                 }
-                let meta = Rect::new(x, y + grid.art_rows + 1, grid.art_cols, 1).intersection(area);
-                if !meta.is_empty() {
+                if let Some(meta) =
+                    clipped_rect(x, y + grid.art_rows as isize + 1, grid.art_cols, 1, area)
+                {
                     frame.render_widget(
                         Paragraph::new(card_meta(
                             view,
@@ -335,8 +355,7 @@ fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
                         meta,
                     );
                 }
-                let hit = Rect::new(x, y, grid.art_cols, grid.art_rows + 2).intersection(area);
-                if !hit.is_empty() {
+                if let Some(hit) = clipped_rect(x, y, grid.art_cols, grid.art_rows + 2, area) {
                     hits.push(CardHit { rect: hit, index });
                 }
                 if !video.is_unavailable() {
@@ -590,32 +609,65 @@ fn card_meta(
     Line::from(spans)
 }
 
-fn draw_cover(frame: &mut Frame, area: Rect, image: &image::RgbaImage) {
-    if area.width == 0 || area.height == 0 || image.width() == 0 || image.height() == 0 {
+fn clipped_rect(x: u16, y: isize, width: u16, height: u16, area: Rect) -> Option<Rect> {
+    let top = y.max(area.y as isize);
+    let bottom = (y + height as isize).min(area.bottom() as isize);
+    if bottom <= top {
+        return None;
+    }
+    let left = x.max(area.x);
+    let right = u32::from(x) + u32::from(width);
+    let right = right.min(u32::from(area.right())) as u16;
+    if right <= left {
+        return None;
+    }
+    Some(Rect::new(
+        left,
+        top as u16,
+        right - left,
+        (bottom - top) as u16,
+    ))
+}
+
+fn draw_cover_at(
+    frame: &mut Frame,
+    clip: Rect,
+    x: u16,
+    y: isize,
+    art_cols: u16,
+    art_rows: u16,
+    image: &image::RgbaImage,
+) {
+    if clip.is_empty()
+        || art_cols == 0
+        || art_rows == 0
+        || image.width() == 0
+        || image.height() == 0
+    {
         return;
     }
-    let (box_w, box_h) = (u32::from(area.width), u32::from(area.height));
+    let (box_w, box_h) = (u32::from(art_cols), u32::from(art_rows));
     let pixel = |x: u32, y: u32| {
         let sx = (x * image.width() / (box_w * 2)).min(image.width() - 1);
         let sy = (y * image.height() / (box_h * 2)).min(image.height() - 1);
         *image.get_pixel(sx, sy)
     };
-    let mut lines = Vec::with_capacity(usize::from(area.height));
-    for row in 0..area.height {
-        let y = u32::from(row) * 2;
-        let mut spans = Vec::with_capacity(usize::from(area.width));
-        for column in 0..area.width {
-            let x = u32::from(column) * 2;
+    let mut lines = Vec::with_capacity(usize::from(clip.height));
+    for line in 0..clip.height {
+        let row = (((clip.y + line) as isize - y).max(0) as u32) * 2;
+        let mut spans = Vec::with_capacity(usize::from(clip.width));
+        for column in 0..clip.width {
+            let col = u32::from((clip.x + column).saturating_sub(x)) * 2;
             spans.push(quadrant_span(&[
-                pixel(x, y),
-                pixel(x + 1, y),
-                pixel(x, y + 1),
-                pixel(x + 1, y + 1),
+                pixel(col, row),
+                pixel(col + 1, row),
+                pixel(col, row + 1),
+                pixel(col + 1, row + 1),
             ]));
         }
         lines.push(Line::from(spans));
     }
-    frame.render_widget(Paragraph::new(Text::from(lines)), area);
+    frame.render_widget(Paragraph::new(Text::from(lines)), clip);
 }
 
 fn quadrant_span(pixels: &[image::Rgba<u8>; 4]) -> Span<'static> {
@@ -1997,6 +2049,55 @@ mod tests {
             .draw(|frame| draw(frame, &mut app, Instant::now()))
             .unwrap();
         assert!(screen_text(&terminal).contains("Video 0"));
+    }
+
+    #[test]
+    fn scrolling_to_the_end_aligns_the_last_row_with_the_bottom() {
+        for (width, height) in [(80, 24), (100, 30), (120, 40), (150, 39), (200, 50)] {
+            let backend = TestBackend::new(width, height);
+            let mut terminal = Terminal::new(backend).unwrap();
+            let mut app = app();
+            app.view = View::Browse;
+            app.feed = Feed {
+                title: "Search · rust".into(),
+                source: "https://example.com".into(),
+                kind: FeedKind::Search,
+                subtitle: "SEARCH · 80 RESULTS".into(),
+                items: (0..80)
+                    .map(|i| Video {
+                        id: format!("v{i}"),
+                        title: format!("Video {i}"),
+                        ..Video::default()
+                    })
+                    .collect(),
+                notice: None,
+                auth: false,
+                fetched_at: 0,
+            };
+            app.table_state.select(Some(79));
+
+            terminal
+                .draw(|frame| draw(frame, &mut app, Instant::now()))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let row = |y: u16| -> String {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect()
+            };
+            // Rows: search, rule, content, bottom rule, status.
+            let last_content = height - 3;
+            assert!(
+                row(last_content).contains("80"),
+                "{width}x{height}: last meta line should sit on the bottom content row: {:?}",
+                row(last_content)
+            );
+            assert!(
+                row(last_content - 1).contains("Video 79"),
+                "{width}x{height}: last title should sit directly above its meta line: {:?}",
+                row(last_content - 1)
+            );
+        }
     }
 
     #[test]
