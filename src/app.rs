@@ -3006,7 +3006,7 @@ mod tests {
         assert_eq!(app.feed_page, 2);
         let spec = app.pending_fetch.take().expect("page-2 fetch queued");
         assert_eq!(spec.page, 2);
-        assert_eq!(spec.limit, 72);
+        assert_eq!(spec.limit, 80);
         assert!(!spec.bypass_cache);
         assert!(app.stack.is_empty(), "paging must not push history");
 
@@ -3016,7 +3016,7 @@ mod tests {
             result: Ok(FeedData {
                 title: "Watch later videos".into(),
                 source: "https://www.youtube.com/playlist?list=WL".into(),
-                items: videos(72),
+                items: videos(80),
                 fetched_at: 0,
             }),
         });
@@ -3027,7 +3027,7 @@ mod tests {
             "{}",
             app.feed.subtitle
         );
-        assert_eq!(app.feed.items.len(), 72);
+        assert_eq!(app.feed.items.len(), 80);
 
         app.page_feed(true);
         let spec = app.pending_fetch.take().expect("page-3 fetch queued");
@@ -3064,7 +3064,7 @@ mod tests {
             assert_eq!(app.feed_page, 2, "n must page on {view:?}");
             let spec = app.pending_fetch.take().expect("n queued a page-2 fetch");
             assert_eq!(spec.page, 2);
-            assert_eq!(spec.limit, 72);
+            assert_eq!(spec.limit, 80);
 
             app.loading = false;
             app.handle_key(key(KeyCode::Char('p')));

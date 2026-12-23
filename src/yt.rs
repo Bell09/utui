@@ -98,7 +98,7 @@ impl FetchSpec {
             id,
             url: url.into(),
             label: label.into(),
-            limit: 72,
+            limit: 80,
             page: 1,
             cookies_browser: None,
             requires_auth: false,
@@ -1160,7 +1160,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("utui-yt-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut spec = FetchSpec::new(1, "https://www.youtube.com/playlist?list=WL", "Watch Later");
-        spec.limit = 72;
+        spec.limit = 80;
         spec.cache_dir = Some(root.clone());
         spec.cookies_browser = Some("firefox".into());
         let video = |id: &str| Video {

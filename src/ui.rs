@@ -2066,15 +2066,15 @@ mod tests {
             .draw(|frame| draw(frame, &mut app, Instant::now()))
             .unwrap();
         let all = screen_text(&terminal);
-        assert!(!all.contains("73"), "page 1 must not show 73: {all}");
+        assert!(!all.contains("81"), "page 1 must not show 81: {all}");
 
         app.feed_page = 2;
         terminal
             .draw(|frame| draw(frame, &mut app, Instant::now()))
             .unwrap();
         let all = screen_text(&terminal);
-        assert!(all.contains("73"), "page 2 must start at 73: {all}");
-        assert!(all.contains("75"), "page 2 ends at 75: {all}");
+        assert!(all.contains("81"), "page 2 must start at 81: {all}");
+        assert!(all.contains("83"), "page 2 ends at 83: {all}");
     }
 
     #[test]
