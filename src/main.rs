@@ -13,23 +13,29 @@ mod util;
 mod yt;
 
 use anyhow::{bail, Context, Result};
-use app::{App, Effect, Msg};
+use app::{App, Effect, Msg, PlayerCommand, PlayerUpdate};
 use clap::{Parser, Subcommand};
 use config::Config;
-use crossterm::event::{self, Event};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
+use crossterm::execute;
 use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use store::Store;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 const COVER_FETCH_CONCURRENCY: usize = 3;
+const MAX_CONCURRENT_DOWNLOADS: usize = 4;
+const MPV_IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+static PLAYER_SOCKET_ID: AtomicU64 = AtomicU64::new(0);
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
@@ -205,6 +211,7 @@ async fn run_json(cli: &Cli, config: &Config, paths: &config::Paths) -> Result<(
     spec.limit = config.results;
     spec.cookies_browser = config.cookies_browser.clone();
     spec.cache_dir = Some(paths.feed_cache_dir());
+    spec.cache_ttl_secs = config.cache_ttl_secs;
     spec.bypass_cache = cli.no_cache;
     let feed = yt::fetch(&spec).await?;
 
@@ -226,9 +233,50 @@ async fn run_json(cli: &Cli, config: &Config, paths: &config::Paths) -> Result<(
     Ok(())
 }
 
+struct SyncJob {
+    video: yt::Video,
+    action: sync::SyncAction,
+    browser: String,
+}
+
+struct DownloadJob {
+    job_id: u64,
+    video: yt::Video,
+    audio: bool,
+    height: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlayEnd {
+    Finished,
+    Stopped,
+}
+
+fn spawn_download_job(
+    config: Config,
+    job: DownloadJob,
+    tx: mpsc::UnboundedSender<Msg>,
+) -> (u64, JoinHandle<()>) {
+    let id = job.job_id;
+    let _ = tx.send(Msg::DownloadStarted { id });
+    let handle = tokio::spawn(async move {
+        let outcome = download_media(&config, &job.video, job.audio, job.height, &tx, id).await;
+        let (ok, message) = match outcome {
+            Ok(message) => (true, message),
+            Err(error) => (false, error.to_string()),
+        };
+        let _ = tx.send(Msg::DownloadDone { id, ok, message });
+    });
+    (id, handle)
+}
+
 async fn run_tui(app: &mut App) -> Result<()> {
+    cleanup_player_sockets();
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let mut terminal = ratatui::init();
+    if app.config.mouse {
+        let _ = execute!(io::stdout(), EnableMouseCapture);
+    }
     app.enable_kitty_cards();
     install_signal_handlers();
     install_panic_hook();
@@ -239,10 +287,37 @@ async fn run_tui(app: &mut App) -> Result<()> {
             let _ = tx.send(Msg::AccountName(name));
         });
     }
+    let sync_browser = app.config.cookies_browser.clone().unwrap_or_default();
+    let (sync_tx, mut sync_rx) = mpsc::unbounded_channel::<SyncJob>();
+    {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            while let Some(job) = sync_rx.recv().await {
+                let outcome = sync::run(&job.action, &job.browser)
+                    .await
+                    .map_err(|error| error.to_string());
+                let (ok, message) = match outcome {
+                    Ok(summary) => (true, summary),
+                    Err(message) => (false, message),
+                };
+                let context = util::truncate(&job.video.title, 40);
+                let _ = tx.send(Msg::SyncDone {
+                    video: Box::new(job.video),
+                    action: job.action,
+                    ok,
+                    message: format!("{context}: {message}"),
+                });
+            }
+        });
+    }
     let mut active_fetch: Option<JoinHandle<()>> = None;
     let mut active_covers: Vec<JoinHandle<()>> = Vec::new();
-    let mut active_sync: Option<JoinHandle<()>> = None;
     let mut active_update: Option<JoinHandle<()>> = None;
+    let mut active_player: Option<mpsc::UnboundedSender<PlayerCommand>> = None;
+    let mut active_playback: Option<JoinHandle<()>> = None;
+    let playback_generation = Arc::new(AtomicU64::new(0));
+    let mut download_queue: VecDeque<DownloadJob> = VecDeque::new();
+    let mut active_downloads: HashMap<u64, JoinHandle<()>> = HashMap::new();
 
     let mut dirty = true;
     let mut last_draw = Instant::now();
@@ -256,7 +331,8 @@ async fn run_tui(app: &mut App) -> Result<()> {
                 || app
                     .toast
                     .as_ref()
-                    .is_some_and(|t| t.is_visible(Instant::now()));
+                    .is_some_and(|t| t.is_visible(Instant::now()))
+                || app.now_playing.is_some();
             let cover_work = app.has_cover_work() || !active_covers.is_empty();
             let poll = if animating || cover_work {
                 Duration::from_millis(35)
@@ -273,11 +349,28 @@ async fn run_tui(app: &mut App) -> Result<()> {
                         handle_paste(app, &text);
                         dirty = true;
                     }
+                    Event::Mouse(mouse) => {
+                        app.handle_mouse(mouse);
+                        dirty = true;
+                    }
                     _ => {}
                 }
             }
 
             while let Ok(message) = rx.try_recv() {
+                match &message {
+                    Msg::DownloadDone { id, .. } => {
+                        active_downloads.remove(id);
+                    }
+                    Msg::PlaybackDone { generation, .. } => {
+                        if *generation != playback_generation.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        active_player = None;
+                        active_playback = None;
+                    }
+                    _ => {}
+                }
                 app.handle_msg(message);
                 dirty = true;
             }
@@ -309,6 +402,9 @@ async fn run_tui(app: &mut App) -> Result<()> {
             if let Some(effect) = app.take_effect() {
                 match effect {
                     Effect::Play { videos, audio } => {
+                        if let Some(handle) = active_playback.take() {
+                            handle.abort();
+                        }
                         let config = app.config.clone();
                         let tx = tx.clone();
                         let title = if videos.len() == 1 {
@@ -320,15 +416,33 @@ async fn run_tui(app: &mut App) -> Result<()> {
                         // browsable. Its output is captured instead of being
                         // written over the TUI.
                         app.toast_info(format!("Playing · {title}"));
-                        tokio::spawn(async move {
-                            let outcome = play_media(&config, &videos, audio).await;
-                            let ok = outcome.is_ok();
-                            let message = match outcome {
-                                Ok(()) => format!("Finished · {title}"),
-                                Err(error) => format!("{title}: {error}"),
+                        let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+                        active_player = Some(commands_tx);
+                        let generation = playback_generation.fetch_add(1, Ordering::SeqCst) + 1;
+                        let generation_counter = playback_generation.clone();
+                        active_playback = Some(tokio::spawn(async move {
+                            let outcome =
+                                play_media_controlled(&config, &videos, audio, &tx, commands_rx)
+                                    .await;
+                            if generation_counter.load(Ordering::SeqCst) != generation {
+                                return;
+                            }
+                            let (ok, message) = match outcome {
+                                Ok(PlayEnd::Finished) => (true, format!("Finished · {title}")),
+                                Ok(PlayEnd::Stopped) => (true, format!("Stopped · {title}")),
+                                Err(error) => (false, format!("{title}: {error}")),
                             };
-                            let _ = tx.send(Msg::PlaybackDone { ok, message });
-                        });
+                            let _ = tx.send(Msg::PlaybackDone {
+                                generation,
+                                ok,
+                                message,
+                            });
+                        }));
+                    }
+                    Effect::Player(command) => {
+                        if let Some(player) = active_player.as_ref() {
+                            let _ = player.send(command);
+                        }
                     }
                     Effect::Download {
                         job_id,
@@ -336,21 +450,18 @@ async fn run_tui(app: &mut App) -> Result<()> {
                         audio,
                         height,
                     } => {
-                        let config = app.config.clone();
-                        let tx = tx.clone();
-                        tokio::spawn(async move {
-                            let outcome =
-                                download_media(&config, &video, audio, height, &tx, job_id).await;
-                            let (ok, message) = match outcome {
-                                Ok(message) => (true, message),
-                                Err(error) => (false, error.to_string()),
-                            };
-                            let _ = tx.send(Msg::DownloadDone {
-                                id: job_id,
-                                ok,
-                                message,
-                            });
+                        download_queue.push_back(DownloadJob {
+                            job_id,
+                            video,
+                            audio,
+                            height,
                         });
+                    }
+                    Effect::CancelDownload { job_id } => {
+                        download_queue.retain(|job| job.job_id != job_id);
+                        if let Some(handle) = active_downloads.remove(&job_id) {
+                            handle.abort();
+                        }
                     }
                     Effect::Copy(value) => app.copy_url(&value),
                     Effect::OpenUrl(url) => match util::open_external(&url) {
@@ -358,30 +469,22 @@ async fn run_tui(app: &mut App) -> Result<()> {
                         Err(error) => app.toast_error(error.to_string()),
                     },
                     Effect::Sync { video, action } => {
-                        if let Some(handle) = active_sync.take() {
-                            handle.abort();
-                        }
-                        let browser = app.config.cookies_browser.clone().unwrap_or_default();
-                        let tx = tx.clone();
-                        active_sync = Some(tokio::spawn(async move {
-                            let outcome = sync::run(&action, &browser)
-                                .await
-                                .map_err(|error| error.to_string());
-                            let (ok, message) = match outcome {
-                                Ok(summary) => (true, summary),
-                                Err(message) => (false, message),
-                            };
-                            let context = util::truncate(&video.title, 40);
-                            let _ = tx.send(Msg::SyncDone {
-                                video: Box::new(video),
-                                action,
-                                ok,
-                                message: format!("{context}: {message}"),
-                            });
-                        }));
+                        let _ = sync_tx.send(SyncJob {
+                            video,
+                            action,
+                            browser: sync_browser.clone(),
+                        });
                     }
                 }
                 dirty = true;
+            }
+
+            while active_downloads.len() < MAX_CONCURRENT_DOWNLOADS {
+                let Some(job) = download_queue.pop_front() else {
+                    break;
+                };
+                let (id, handle) = spawn_download_job(app.config.clone(), job, tx.clone());
+                active_downloads.insert(id, handle);
             }
 
             if app.poll_theme() {
@@ -421,7 +524,8 @@ async fn run_tui(app: &mut App) -> Result<()> {
                 || app
                     .toast
                     .as_ref()
-                    .is_some_and(|t| t.is_visible(Instant::now()));
+                    .is_some_and(|t| t.is_visible(Instant::now()))
+                || app.now_playing.is_some();
             let tick = if animating {
                 Duration::from_millis(100)
             } else {
@@ -449,6 +553,16 @@ async fn run_tui(app: &mut App) -> Result<()> {
     }
     .await;
 
+    if let Some(handle) = active_playback.take() {
+        handle.abort();
+    }
+    cleanup_player_sockets();
+    for (_, handle) in active_downloads.drain() {
+        handle.abort();
+    }
+    if app.config.mouse {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+    }
     if app.kitty_covers.ever_sent() {
         let covers = app.kitty_covers.cleanup();
         if !covers.is_empty() {
@@ -465,8 +579,11 @@ async fn run_tui(app: &mut App) -> Result<()> {
 }
 
 fn handle_paste(app: &mut App, text: &str) {
-    if let Some(app::Overlay::Search(input)) = app.overlay.as_mut() {
-        input.insert_str(text);
+    match app.overlay.as_mut() {
+        Some(app::Overlay::Search(input)) | Some(app::Overlay::Palette(input)) => {
+            input.insert_str(text);
+        }
+        _ => {}
     }
 }
 
@@ -495,6 +612,19 @@ fn add_comma_option(args: &mut Vec<String>, name: &str, key: &str, value: &str) 
         }
     }
     args.push(format!("{prefix}{pair}"));
+}
+
+/// Remove IPC sockets left behind by aborted playback tasks.
+fn cleanup_player_sockets() {
+    let prefix = format!("utui-mpv-{}-", std::process::id());
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.filter_map(|entry| entry.ok()) {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Hand mpv's yt-dlp hook the same browser cookies the rest of utui uses.
@@ -618,34 +748,264 @@ fn player_args(config: &Config, videos: &[yt::Video], audio: bool) -> Vec<String
     args
 }
 
-async fn play_media(config: &Config, videos: &[yt::Video], audio: bool) -> Result<()> {
+fn player_socket_path() -> PathBuf {
+    let id = PLAYER_SOCKET_ID.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("utui-mpv-{}-{id}.sock", std::process::id()))
+}
+
+#[cfg(unix)]
+fn set_input_ipc(args: &mut Vec<String>, path: &Path) {
+    let Some(path) = path.to_str() else {
+        return;
+    };
+    let option = format!("--input-ipc-server={path}");
+    if let Some(existing) = args
+        .iter_mut()
+        .find(|arg| arg.starts_with("--input-ipc-server="))
+    {
+        *existing = option;
+        return;
+    }
+    if let Some(index) = args.iter().position(|arg| arg == "--input-ipc-server") {
+        if let Some(value) = args.get_mut(index + 1) {
+            *value = path.to_string();
+        } else {
+            args.push(path.to_string());
+        }
+        return;
+    }
+    // Media URLs follow `--`; options appended after it would be treated as
+    // playlist entries, so the socket option has to go before the separator.
+    if let Some(index) = args.iter().position(|arg| arg == "--") {
+        args.insert(index, option);
+    } else {
+        args.push(option);
+    }
+}
+
+fn mpv_command(command: PlayerCommand) -> String {
+    let value = match command {
+        PlayerCommand::TogglePause => serde_json::json!({"command": ["cycle", "pause"]}),
+        PlayerCommand::SeekRelative(seconds) => {
+            serde_json::json!({"command": ["seek", seconds, "relative"]})
+        }
+        PlayerCommand::PreviousTrack => serde_json::json!({"command": ["playlist-prev"]}),
+        PlayerCommand::NextTrack => serde_json::json!({"command": ["playlist-next"]}),
+        PlayerCommand::Stop => serde_json::json!({"command": ["quit"]}),
+        PlayerCommand::VolumeDelta(delta) => {
+            serde_json::json!({"command": ["add", "volume", delta]})
+        }
+    };
+    value.to_string()
+}
+
+fn parse_mpv_event(line: &str) -> Option<PlayerUpdate> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    if value.get("event").and_then(|event| event.as_str()) != Some("property-change") {
+        return None;
+    }
+    let name = value.get("name").and_then(|name| name.as_str())?;
+    let data = value.get("data")?;
+    let mut update = PlayerUpdate::default();
+    match name {
+        "time-pos" => update.position = data.as_f64(),
+        "duration" => update.duration = data.as_f64(),
+        "pause" => update.paused = data.as_bool(),
+        "playlist-pos" => update.index = data.as_u64().map(|value| value as usize),
+        "playlist-count" => update.total = data.as_u64().map(|value| value as usize),
+        "volume" => update.volume = data.as_f64(),
+        "media-title" => update.title = data.as_str().map(str::to_string),
+        _ => return None,
+    }
+    Some(update)
+}
+
+async fn wait_with_commands(
+    child: &mut Child,
+    commands: &mut mpsc::UnboundedReceiver<PlayerCommand>,
+) -> Result<(std::process::ExitStatus, PlayEnd)> {
+    loop {
+        tokio::select! {
+            status = child.wait() => {
+                return Ok((status.context("could not wait for player")?, PlayEnd::Finished));
+            }
+            command = commands.recv() => {
+                match command {
+                    Some(PlayerCommand::Stop) => {
+                        let _ = child.kill().await;
+                        let status = child.wait().await.context("could not wait for player")?;
+                        return Ok((status, PlayEnd::Stopped));
+                    }
+                    Some(_) => {}
+                    None => {
+                        let status = child.wait().await.context("could not wait for player")?;
+                        return Ok((status, PlayEnd::Finished));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn monitor_mpv(
+    child: &mut Child,
+    path: &Path,
+    tx: &mpsc::UnboundedSender<Msg>,
+    commands: &mut mpsc::UnboundedReceiver<PlayerCommand>,
+) -> Result<(std::process::ExitStatus, PlayEnd)> {
+    let deadline = Instant::now() + MPV_IPC_CONNECT_TIMEOUT;
+    let stream = loop {
+        match tokio::net::UnixStream::connect(path).await {
+            Ok(stream) => break Some(stream),
+            Err(_) => {
+                if let Some(status) = child.try_wait().context("could not poll player")? {
+                    return Ok((status, PlayEnd::Finished));
+                }
+                if Instant::now() >= deadline {
+                    break None;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    let Some(stream) = stream else {
+        return wait_with_commands(child, commands).await;
+    };
+    let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader).lines();
+    for property in [
+        (1, "time-pos"),
+        (2, "duration"),
+        (3, "pause"),
+        (4, "playlist-pos"),
+        (5, "playlist-count"),
+        (6, "volume"),
+        (7, "media-title"),
+    ] {
+        let payload = serde_json::json!({
+            "command": ["observe_property", property.0, property.1]
+        });
+        let _ = writer.write_all(payload.to_string().as_bytes()).await;
+        let _ = writer.write_all(b"\n").await;
+    }
+    let _ = writer.flush().await;
+    let mut stopped = false;
+
+    'monitor: loop {
+        tokio::select! {
+            line = lines.next_line() => {
+                match line {
+                    Ok(Some(line)) => {
+                        if let Some(update) = parse_mpv_event(&line) {
+                            let _ = tx.send(Msg::PlayerUpdate(update));
+                        }
+                    }
+                    _ => break 'monitor,
+                }
+            }
+            command = commands.recv() => {
+                match command {
+                    Some(PlayerCommand::Stop) => {
+                        stopped = true;
+                        let payload = mpv_command(PlayerCommand::Stop);
+                        let _ = writer.write_all(payload.as_bytes()).await;
+                        let _ = writer.write_all(b"\n").await;
+                        let _ = writer.flush().await;
+                    }
+                    Some(command) => {
+                        let payload = mpv_command(command);
+                        let _ = writer.write_all(payload.as_bytes()).await;
+                        let _ = writer.write_all(b"\n").await;
+                        let _ = writer.flush().await;
+                    }
+                    None => break 'monitor,
+                }
+            }
+            status = child.wait() => {
+                let status = status.context("could not wait for player")?;
+                return Ok((status, if stopped { PlayEnd::Stopped } else { PlayEnd::Finished }));
+            }
+        }
+    }
+    let (status, end) = wait_with_commands(child, commands).await?;
+    Ok((status, if stopped { PlayEnd::Stopped } else { end }))
+}
+
+async fn play_media_controlled(
+    config: &Config,
+    videos: &[yt::Video],
+    audio: bool,
+    tx: &mpsc::UnboundedSender<Msg>,
+    mut commands: mpsc::UnboundedReceiver<PlayerCommand>,
+) -> Result<PlayEnd> {
     if videos.is_empty() {
         bail!("nothing to play");
     }
+    let mut args = player_args(config, videos, audio);
+    #[cfg(unix)]
+    let ipc_path = player_is_mpv(&config.player).then(player_socket_path);
+    #[cfg(unix)]
+    if let Some(path) = &ipc_path {
+        let _ = std::fs::remove_file(path);
+        set_input_ipc(&mut args, path);
+    }
+    #[cfg(not(unix))]
+    let ipc_path: Option<PathBuf> = None;
+
     let mut command = Command::new(&config.player);
     command
-        .args(player_args(config, videos, audio))
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let output = command
-        .output()
-        .await
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command
+        .spawn()
         .with_context(|| format!("could not launch player {}", config.player))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let last = stderr
-            .lines()
-            .rev()
-            .find(|line| !line.trim().is_empty())
-            .map(str::trim)
-            .unwrap_or("");
-        if last.is_empty() {
-            bail!("{} exited with {}", config.player, output.status);
+
+    let stderr = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let Some(stderr) = stderr else {
+            return String::new();
+        };
+        let mut lines = BufReader::new(stderr).lines();
+        let mut last = String::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                last = trimmed.to_string();
+            }
         }
-        bail!("{} exited with {}: {last}", config.player, output.status);
+        last
+    });
+
+    #[cfg(unix)]
+    let outcome = if let Some(path) = &ipc_path {
+        monitor_mpv(&mut child, path, tx, &mut commands).await
+    } else {
+        wait_with_commands(&mut child, &mut commands).await
+    };
+    #[cfg(not(unix))]
+    let outcome = {
+        let _ = ipc_path;
+        wait_with_commands(&mut child, &mut commands).await
+    };
+
+    #[cfg(unix)]
+    if let Some(path) = &ipc_path {
+        let _ = std::fs::remove_file(path);
     }
-    Ok(())
+
+    let (status, end) = outcome?;
+    let last_error = stderr_task.await.unwrap_or_default();
+    if !status.success() && end != PlayEnd::Stopped {
+        if last_error.is_empty() {
+            bail!("{} exited with {}", config.player, status);
+        }
+        bail!("{} exited with {}: {last_error}", config.player, status);
+    }
+    Ok(end)
 }
 
 fn video_format(height: Option<u32>) -> String {

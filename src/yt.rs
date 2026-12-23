@@ -58,6 +58,15 @@ impl Video {
     pub fn is_live(&self) -> bool {
         self.live
     }
+
+    /// Entries YouTube lists without a playable video (private, deleted, or
+    /// terminated uploads) come back with a placeholder title.
+    pub fn is_unavailable(&self) -> bool {
+        matches!(
+            self.title.as_str(),
+            "[Private video]" | "[Deleted video]" | "[Unavailable video]"
+        )
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -454,7 +463,7 @@ pub fn update_cached_views(spec: &FetchSpec, updates: &[(String, u64)]) {
     if updates.is_empty() {
         return;
     }
-    let Some(path) = cache_path(spec) else {
+    let Some(path) = existing_cache_path(spec) else {
         return;
     };
     let Ok(bytes) = std::fs::read(&path) else {
@@ -478,6 +487,7 @@ pub fn update_cached_views(spec: &FetchSpec, updates: &[(String, u64)]) {
         return;
     }
     if let Ok(body) = serde_json::to_vec(&CachedFeedRef {
+        schema_version: CACHE_SCHEMA_VERSION,
         saved_at: cached.saved_at,
         data: &cached.data,
     }) {
@@ -667,8 +677,10 @@ fn last_error_line(stderr: &str) -> Option<String> {
         })
 }
 
-fn cache_path(spec: &FetchSpec) -> Option<PathBuf> {
-    let cache_dir = spec.cache_dir.as_ref()?;
+pub const CACHE_SCHEMA_VERSION: u32 = 1;
+
+fn cache_file_name(spec: &FetchSpec) -> Option<String> {
+    spec.cache_dir.as_ref()?;
     let key = format!(
         "{}|{}|{}|{}|v3",
         spec.url,
@@ -676,21 +688,44 @@ fn cache_path(spec: &FetchSpec) -> Option<PathBuf> {
         spec.page,
         spec.cookies_browser.as_deref().unwrap_or("")
     );
+    Some(format!("{:016x}.json", fnv1a64(key.as_bytes())))
+}
+
+/// Cache files live directly inside the feed cache directory. Older builds
+/// nested a second `feeds/` folder; reads fall back to those files.
+fn cache_path(spec: &FetchSpec) -> Option<PathBuf> {
+    Some(spec.cache_dir.as_ref()?.join(cache_file_name(spec)?))
+}
+
+fn legacy_cache_path(spec: &FetchSpec) -> Option<PathBuf> {
     Some(
-        cache_dir
+        spec.cache_dir
+            .as_ref()?
             .join("feeds")
-            .join(format!("{:016x}.json", fnv1a64(key.as_bytes()))),
+            .join(cache_file_name(spec)?),
     )
+}
+
+fn existing_cache_path(spec: &FetchSpec) -> Option<PathBuf> {
+    let current = cache_path(spec)?;
+    if current.is_file() {
+        return Some(current);
+    }
+    let legacy = legacy_cache_path(spec)?;
+    legacy.is_file().then_some(legacy)
 }
 
 #[derive(Serialize)]
 struct CachedFeedRef<'a> {
+    schema_version: u32,
     saved_at: i64,
     data: &'a FeedData,
 }
 
 #[derive(Serialize, Deserialize)]
 struct CachedFeed {
+    #[serde(default)]
+    schema_version: u32,
     saved_at: i64,
     data: FeedData,
 }
@@ -699,9 +734,12 @@ fn read_cache(spec: &FetchSpec) -> Option<FeedData> {
     if spec.cache_ttl_secs == 0 {
         return None;
     }
-    let path = cache_path(spec)?;
+    let path = existing_cache_path(spec)?;
     let bytes = std::fs::read(path).ok()?;
     let cached: CachedFeed = serde_json::from_slice(&bytes).ok()?;
+    if cached.schema_version > CACHE_SCHEMA_VERSION {
+        return None;
+    }
     if now_unix().saturating_sub(cached.saved_at) <= spec.cache_ttl_secs as i64 {
         Some(cached.data)
     } else {
@@ -725,6 +763,7 @@ fn write_cache(spec: &FetchSpec, data: &FeedData) {
     if serde_json::to_writer(
         &mut body,
         &CachedFeedRef {
+            schema_version: CACHE_SCHEMA_VERSION,
             saved_at: now_unix(),
             data,
         },
@@ -732,6 +771,12 @@ fn write_cache(spec: &FetchSpec, data: &FeedData) {
     .is_ok()
     {
         let _ = write_atomic(&path, &body);
+        // Reading an older cache entry migrates it to the flat layout.
+        if let Some(legacy) = legacy_cache_path(spec) {
+            if legacy != path && legacy.is_file() {
+                let _ = std::fs::remove_file(legacy);
+            }
+        }
         crate::util::prune_cache_dir(parent, MAX_FEED_CACHE_FILES);
     }
 }
@@ -777,7 +822,7 @@ pub fn remove_cached_item(
     video_id: &str,
 ) {
     let spec = cache_spec_for_feed(cache_dir, url, limit, page, cookies_browser);
-    let Some(path) = cache_path(&spec) else {
+    let Some(path) = existing_cache_path(&spec) else {
         return;
     };
     let Ok(bytes) = std::fs::read(&path) else {
@@ -791,6 +836,7 @@ pub fn remove_cached_item(
     if cached.data.items.len() == before {
         return;
     }
+    cached.schema_version = CACHE_SCHEMA_VERSION;
     if let Ok(body) = serde_json::to_vec(&cached) {
         let _ = write_atomic(&path, body);
     }
@@ -805,7 +851,10 @@ pub fn invalidate_cached_feed(
     cookies_browser: Option<&str>,
 ) {
     let spec = cache_spec_for_feed(cache_dir, url, limit, page, cookies_browser);
-    if let Some(path) = cache_path(&spec) {
+    for path in [cache_path(&spec), legacy_cache_path(&spec)]
+        .into_iter()
+        .flatten()
+    {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -1024,6 +1073,65 @@ mod tests {
             items[0].channel_url.as_deref(),
             Some("https://www.youtube.com/channel/UCROOT")
         );
+    }
+
+    #[test]
+    fn cache_files_live_flat_and_legacy_nested_files_still_load() {
+        let root = std::env::temp_dir().join(format!("utui-yt-flat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut spec = FetchSpec::new(1, "https://example.com/feed", "test");
+        spec.cache_dir = Some(root.clone());
+        let path = cache_path(&spec).unwrap();
+        assert_eq!(
+            path.parent(),
+            Some(root.as_path()),
+            "no nested feeds/ folder"
+        );
+
+        let legacy = legacy_cache_path(&spec).unwrap();
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        let data = FeedData {
+            title: "Old".into(),
+            source: spec.url.clone(),
+            items: vec![Video {
+                id: "a".into(),
+                ..Video::default()
+            }],
+            fetched_at: 1,
+        };
+        let bytes = serde_json::to_vec(&CachedFeedRef {
+            schema_version: CACHE_SCHEMA_VERSION,
+            saved_at: now_unix(),
+            data: &data,
+        })
+        .unwrap();
+        std::fs::write(&legacy, bytes).unwrap();
+
+        let cached = read_cache(&spec).expect("legacy cache is read");
+        assert_eq!(cached.items[0].id, "a");
+        write_cache(&spec, &cached);
+        assert!(path.is_file(), "rewrites use the flat path");
+        assert!(!legacy.exists(), "legacy duplicate is cleaned up");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn placeholder_titles_are_marked_unavailable() {
+        let private = Video {
+            title: "[Private video]".into(),
+            ..Video::default()
+        };
+        let deleted = Video {
+            title: "[Deleted video]".into(),
+            ..Video::default()
+        };
+        let normal = Video {
+            title: "Normal".into(),
+            ..Video::default()
+        };
+        assert!(private.is_unavailable());
+        assert!(deleted.is_unavailable());
+        assert!(!normal.is_unavailable());
     }
 
     #[test]

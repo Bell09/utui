@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub fn now_unix() -> i64 {
@@ -100,10 +100,15 @@ pub fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
     Ok(())
 }
 
+/// Cache files older than this are pruned even if the directory is small.
+pub const CACHE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Keep at most `keep` files and drop anything older than [`CACHE_MAX_AGE`].
 pub fn prune_cache_dir(dir: &Path, keep: usize) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let now = SystemTime::now();
     let mut files: Vec<(SystemTime, std::path::PathBuf)> = Vec::new();
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
@@ -114,6 +119,13 @@ pub fn prune_cache_dir(dir: &Path, keep: usize) {
             continue;
         }
         if let Ok(modified) = meta.modified() {
+            if now
+                .duration_since(modified)
+                .is_ok_and(|age| age > CACHE_MAX_AGE)
+            {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
             files.push((modified, path));
         }
     }
@@ -233,6 +245,30 @@ mod tests {
                 "newest f{i} should survive"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_cache_dir_drops_expired_files_even_when_under_the_count() {
+        let dir = std::env::temp_dir().join(format!("utui-prune-age-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.json");
+        let fresh = dir.join("fresh.json");
+        std::fs::write(&old, "{}").unwrap();
+        std::fs::write(&fresh, "{}").unwrap();
+        let stale = SystemTime::now() - Duration::from_secs(9 * 24 * 60 * 60);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
+
+        prune_cache_dir(&dir, 10);
+
+        assert!(!old.exists(), "files past the TTL are removed");
+        assert!(fresh.exists(), "fresh files survive");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

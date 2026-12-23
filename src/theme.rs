@@ -1,4 +1,5 @@
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier, Style};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -34,6 +35,8 @@ pub struct Theme {
     pub selection_fg: Color,
     pub selection_bg: Color,
     pub bar_keys: [Color; 5],
+    /// Selection is drawn with REVERSED instead of colours (NO_COLOR / mono).
+    pub mono: bool,
 }
 
 impl Default for Theme {
@@ -50,6 +53,7 @@ impl Default for Theme {
             selection_fg: DEFAULT_SELECTION_FG,
             selection_bg: DEFAULT_SELECTION_BG,
             bar_keys: DEFAULT_BAR_KEYS,
+            mono: false,
         }
     }
 }
@@ -95,7 +99,343 @@ impl Theme {
             selection_fg: p[0],
             selection_bg: p[4],
             bar_keys: [p[1], p[2], p[3], p[4], p[5]],
+            mono: false,
         }
+    }
+
+    /// The style used for the highlighted row/card. Mono themes swap colour
+    /// for reverse video so NO_COLOR terminals still show a selection.
+    pub fn selection_style(&self) -> Style {
+        let base = Style::default()
+            .fg(self.selection_fg)
+            .bg(self.selection_bg)
+            .add_modifier(Modifier::BOLD);
+        if self.mono {
+            base.add_modifier(Modifier::REVERSED)
+        } else {
+            base
+        }
+    }
+
+    pub fn monochrome() -> Self {
+        Self {
+            text: Color::Reset,
+            muted: Color::Reset,
+            accent: Color::Reset,
+            accent2: Color::Reset,
+            brand: Color::Reset,
+            success: Color::Reset,
+            warn: Color::Reset,
+            error: Color::Reset,
+            selection_fg: Color::Reset,
+            selection_bg: Color::Reset,
+            bar_keys: [Color::Reset; 5],
+            mono: true,
+        }
+    }
+
+    pub fn no_color() -> Self {
+        Self::monochrome()
+    }
+
+    /// Resolve a configured theme name or path.
+    pub fn resolve(choice: &str, config_dir: &Path) -> Self {
+        let choice = choice.trim();
+        if choice.is_empty() || choice.eq_ignore_ascii_case("auto") {
+            return Self::load_with_source()
+                .map(|(theme, _)| theme)
+                .unwrap_or_default();
+        }
+        if let Some(theme) = Self::preset(choice) {
+            return theme;
+        }
+        let path = custom_theme_path(choice, config_dir);
+        load_custom_theme(&path).unwrap_or_default()
+    }
+
+    pub fn preset(name: &str) -> Option<Self> {
+        let name = name.trim().to_ascii_lowercase();
+        if name == "default" {
+            return Some(Self::default());
+        }
+        if name == "mono" {
+            return Some(Self::monochrome());
+        }
+        let preset = THEME_PRESETS.iter().find(|(key, _, _)| *key == name)?;
+        Some(preset.2())
+    }
+}
+
+/// Built-in themes offered by the picker and `:theme <name>`.
+type ThemePreset = fn() -> Theme;
+
+pub const THEME_PRESETS: &[(&str, &str, ThemePreset)] = &[
+    ("default", "terminal palette + cyan accent", default_theme),
+    (
+        "mono",
+        "monochrome, reverse-video selection",
+        Theme::monochrome,
+    ),
+    ("gruvbox", "warm retro palette", gruvbox_theme),
+    ("nord", "north-bluetooth palette", nord_theme),
+    ("tokyo", "tokyo-night palette", tokyo_theme),
+    ("catppuccin", "catppuccin mocha", catppuccin_theme),
+    ("dracula", "dracula palette", dracula_theme),
+];
+
+fn default_theme() -> Theme {
+    Theme::default()
+}
+
+fn gruvbox_theme() -> Theme {
+    Theme {
+        text: Color::Rgb(0xeb, 0xdb, 0xb2),
+        muted: Color::Rgb(0x92, 0x83, 0x74),
+        accent: Color::Rgb(0xfe, 0x80, 0x19),
+        accent2: Color::Rgb(0x83, 0xa5, 0x98),
+        brand: Color::Rgb(0xb8, 0xbb, 0x26),
+        success: Color::Rgb(0xb8, 0xbb, 0x26),
+        warn: Color::Rgb(0xfa, 0xbd, 0x2f),
+        error: Color::Rgb(0xfb, 0x49, 0x34),
+        selection_fg: Color::Rgb(0x28, 0x28, 0x28),
+        selection_bg: Color::Rgb(0xfe, 0x80, 0x19),
+        bar_keys: [
+            Color::Rgb(0xfb, 0x49, 0x34),
+            Color::Rgb(0xb8, 0xbb, 0x26),
+            Color::Rgb(0xfa, 0xbd, 0x2f),
+            Color::Rgb(0xfe, 0x80, 0x19),
+            Color::Rgb(0xd3, 0x86, 0x9b),
+        ],
+        mono: false,
+    }
+}
+
+fn nord_theme() -> Theme {
+    Theme {
+        text: Color::Rgb(0xec, 0xef, 0xf4),
+        muted: Color::Rgb(0x4c, 0x56, 0x6a),
+        accent: Color::Rgb(0x88, 0xc0, 0xd0),
+        accent2: Color::Rgb(0x81, 0xa1, 0xc1),
+        brand: Color::Rgb(0xa3, 0xbe, 0x8c),
+        success: Color::Rgb(0xa3, 0xbe, 0x8c),
+        warn: Color::Rgb(0xeb, 0xcb, 0x8b),
+        error: Color::Rgb(0xbf, 0x61, 0x6a),
+        selection_fg: Color::Rgb(0x2e, 0x34, 0x40),
+        selection_bg: Color::Rgb(0x88, 0xc0, 0xd0),
+        bar_keys: [
+            Color::Rgb(0xbf, 0x61, 0x6a),
+            Color::Rgb(0xa3, 0xbe, 0x8c),
+            Color::Rgb(0xeb, 0xcb, 0x8b),
+            Color::Rgb(0x88, 0xc0, 0xd0),
+            Color::Rgb(0xb4, 0x8e, 0xad),
+        ],
+        mono: false,
+    }
+}
+
+fn tokyo_theme() -> Theme {
+    Theme {
+        text: Color::Rgb(0xc0, 0xca, 0xf5),
+        muted: Color::Rgb(0x56, 0x5f, 0x89),
+        accent: Color::Rgb(0x7a, 0xa2, 0xf7),
+        accent2: Color::Rgb(0x7d, 0xcf, 0xff),
+        brand: Color::Rgb(0x9e, 0xce, 0x6a),
+        success: Color::Rgb(0x9e, 0xce, 0x6a),
+        warn: Color::Rgb(0xe0, 0xaf, 0x68),
+        error: Color::Rgb(0xf7, 0x76, 0x8e),
+        selection_fg: Color::Rgb(0x1a, 0x1b, 0x26),
+        selection_bg: Color::Rgb(0x7a, 0xa2, 0xf7),
+        bar_keys: [
+            Color::Rgb(0xf7, 0x76, 0x8e),
+            Color::Rgb(0x9e, 0xce, 0x6a),
+            Color::Rgb(0xe0, 0xaf, 0x68),
+            Color::Rgb(0x7a, 0xa2, 0xf7),
+            Color::Rgb(0xbb, 0x9a, 0xf7),
+        ],
+        mono: false,
+    }
+}
+
+fn catppuccin_theme() -> Theme {
+    Theme {
+        text: Color::Rgb(0xcd, 0xd6, 0xf4),
+        muted: Color::Rgb(0x6c, 0x70, 0x86),
+        accent: Color::Rgb(0x89, 0xb4, 0xfa),
+        accent2: Color::Rgb(0x94, 0xe2, 0xd5),
+        brand: Color::Rgb(0xa6, 0xe3, 0xa1),
+        success: Color::Rgb(0xa6, 0xe3, 0xa1),
+        warn: Color::Rgb(0xf9, 0xe2, 0xaf),
+        error: Color::Rgb(0xf3, 0x8b, 0xa8),
+        selection_fg: Color::Rgb(0x1e, 0x1e, 0x2e),
+        selection_bg: Color::Rgb(0x89, 0xb4, 0xfa),
+        bar_keys: [
+            Color::Rgb(0xf3, 0x8b, 0xa8),
+            Color::Rgb(0xa6, 0xe3, 0xa1),
+            Color::Rgb(0xf9, 0xe2, 0xaf),
+            Color::Rgb(0x89, 0xb4, 0xfa),
+            Color::Rgb(0xcb, 0xa6, 0xf7),
+        ],
+        mono: false,
+    }
+}
+
+fn dracula_theme() -> Theme {
+    Theme {
+        text: Color::Rgb(0xf8, 0xf8, 0xf2),
+        muted: Color::Rgb(0x62, 0x72, 0xa4),
+        accent: Color::Rgb(0xbd, 0x93, 0xf9),
+        accent2: Color::Rgb(0x8b, 0xe9, 0xfd),
+        brand: Color::Rgb(0x50, 0xfa, 0x7b),
+        success: Color::Rgb(0x50, 0xfa, 0x7b),
+        warn: Color::Rgb(0xf1, 0xfa, 0x8c),
+        error: Color::Rgb(0xff, 0x55, 0x55),
+        selection_fg: Color::Rgb(0x28, 0x2a, 0x36),
+        selection_bg: Color::Rgb(0xbd, 0x93, 0xf9),
+        bar_keys: [
+            Color::Rgb(0xff, 0x55, 0x55),
+            Color::Rgb(0x50, 0xfa, 0x7b),
+            Color::Rgb(0xf1, 0xfa, 0x8c),
+            Color::Rgb(0xbd, 0x93, 0xf9),
+            Color::Rgb(0xff, 0x79, 0xc6),
+        ],
+        mono: false,
+    }
+}
+
+/// Theme names shown in the picker. `auto` follows pywal/wallust/matugen and
+/// `custom` reads `<config>/theme.toml` when that file exists.
+pub fn picker_names(config_dir: &Path) -> Vec<String> {
+    let mut names = vec!["auto".to_string()];
+    if config_dir.join("theme.toml").is_file() {
+        names.push("custom".to_string());
+    }
+    names.extend(THEME_PRESETS.iter().map(|(name, _, _)| (*name).to_string()));
+    names
+}
+
+pub fn picker_description(name: &str) -> &'static str {
+    match name {
+        "auto" => "follow pywal / wallust / matugen",
+        "custom" => "theme.toml in the utui config directory",
+        _ => THEME_PRESETS
+            .iter()
+            .find(|(key, _, _)| *key == name)
+            .map(|(_, description, _)| *description)
+            .unwrap_or("theme"),
+    }
+}
+
+pub fn custom_theme_path(choice: &str, config_dir: &Path) -> PathBuf {
+    if choice.eq_ignore_ascii_case("custom") {
+        return config_dir.join("theme.toml");
+    }
+    let path = PathBuf::from(choice);
+    if let Some(rest) = choice.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    if path.is_absolute() {
+        path
+    } else {
+        config_dir.join(path)
+    }
+}
+
+pub fn theme_source_for(choice: &str, config_dir: &Path) -> Option<PathBuf> {
+    let choice = choice.trim();
+    if choice.is_empty() || choice.eq_ignore_ascii_case("auto") {
+        return Theme::source_file();
+    }
+    if Theme::preset(choice).is_some() {
+        return None;
+    }
+    let path = custom_theme_path(choice, config_dir);
+    path.is_file().then_some(path)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct PartialTheme {
+    text: Option<String>,
+    muted: Option<String>,
+    accent: Option<String>,
+    accent2: Option<String>,
+    brand: Option<String>,
+    success: Option<String>,
+    warn: Option<String>,
+    error: Option<String>,
+    selection_fg: Option<String>,
+    selection_bg: Option<String>,
+    bar_keys: Option<Vec<String>>,
+}
+
+fn load_custom_theme(path: &Path) -> Option<Theme> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let raw: PartialTheme = toml::from_str(&text).ok()?;
+    let mut theme = Theme::default();
+    if let Some(value) = raw.text.as_deref() {
+        theme.text = parse_color(value)?;
+    }
+    if let Some(value) = raw.muted.as_deref() {
+        theme.muted = parse_color(value)?;
+    }
+    if let Some(value) = raw.accent.as_deref() {
+        theme.accent = parse_color(value)?;
+    }
+    if let Some(value) = raw.accent2.as_deref() {
+        theme.accent2 = parse_color(value)?;
+    }
+    if let Some(value) = raw.brand.as_deref() {
+        theme.brand = parse_color(value)?;
+    }
+    if let Some(value) = raw.success.as_deref() {
+        theme.success = parse_color(value)?;
+    }
+    if let Some(value) = raw.warn.as_deref() {
+        theme.warn = parse_color(value)?;
+    }
+    if let Some(value) = raw.error.as_deref() {
+        theme.error = parse_color(value)?;
+    }
+    if let Some(value) = raw.selection_fg.as_deref() {
+        theme.selection_fg = parse_color(value)?;
+    }
+    if let Some(value) = raw.selection_bg.as_deref() {
+        theme.selection_bg = parse_color(value)?;
+    }
+    if let Some(keys) = raw.bar_keys {
+        if keys.len() != 5 {
+            return None;
+        }
+        for (slot, value) in theme.bar_keys.iter_mut().zip(keys) {
+            *slot = parse_color(&value)?;
+        }
+    }
+    Some(theme)
+}
+
+pub fn parse_color(value: &str) -> Option<Color> {
+    let trimmed = value.trim();
+    if trimmed.starts_with('#') {
+        return parse_hex(trimmed);
+    }
+    if let Ok(index) = trimmed.parse::<u8>() {
+        return Some(Color::Indexed(index));
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "reset" | "default" => Some(Color::Reset),
+        "black" => Some(Color::Black),
+        "red" => Some(Color::Red),
+        "green" => Some(Color::Green),
+        "yellow" => Some(Color::Yellow),
+        "blue" => Some(Color::Blue),
+        "magenta" => Some(Color::Magenta),
+        "cyan" => Some(Color::Cyan),
+        "white" => Some(Color::White),
+        "gray" | "grey" => Some(Color::Gray),
+        "darkgray" | "darkgrey" => Some(Color::DarkGray),
+        _ => None,
     }
 }
 
@@ -647,5 +987,53 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(outputs, vec![home.join("out/colors.json")]);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn theme_presets_are_selectable_and_monochrome_reverses() {
+        assert!(THEME_PRESETS.len() >= 6);
+        for (name, _, _) in THEME_PRESETS {
+            assert!(Theme::preset(name).is_some(), "missing preset {name}");
+        }
+        let mono = Theme::preset("mono").unwrap();
+        assert!(mono.mono);
+        assert!(mono
+            .selection_style()
+            .add_modifier
+            .contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn resolve_accepts_preset_names() {
+        let dir = std::env::temp_dir().join(format!("utui-theme-resolve-{}", std::process::id()));
+        let theme = Theme::resolve("nord", &dir);
+        assert_eq!(theme.accent, Color::Rgb(0x88, 0xc0, 0xd0));
+        let unknown = Theme::resolve("definitely-not-a-theme", &dir);
+        assert_eq!(unknown.accent, DEFAULT_ACCENT);
+    }
+
+    #[test]
+    fn custom_theme_toml_loads() {
+        let dir = std::env::temp_dir().join(format!("utui-theme-custom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("theme.toml"),
+            "accent = \"#7ec8a0\"\nselection_bg = \"#101010\"\n",
+        )
+        .unwrap();
+        let theme = Theme::resolve("custom", &dir);
+        assert_eq!(theme.accent, Color::Rgb(0x7e, 0xc8, 0xa0));
+        assert_eq!(theme.selection_bg, Color::Rgb(0x10, 0x10, 0x10));
+        assert!(picker_names(&dir).contains(&"custom".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_color_accepts_names_hex_and_indexes() {
+        assert_eq!(parse_color("#123456"), Some(Color::Rgb(0x12, 0x34, 0x56)));
+        assert_eq!(parse_color("rgb(1,2,3)"), None);
+        assert_eq!(parse_color("red"), Some(Color::Red));
+        assert_eq!(parse_color("0"), Some(Color::Indexed(0)));
+        assert_eq!(parse_color("nope"), None);
     }
 }

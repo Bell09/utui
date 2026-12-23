@@ -2,12 +2,13 @@ use crate::config::{Config, Paths};
 use crate::covers::{Cover, CoverCache, CoverRequest, KittyCover};
 use crate::store::{RememberedFeed, Store};
 use crate::sync::SyncAction;
-use crate::theme::Theme;
+use crate::theme::{self, Theme};
 use crate::update::{self, Update};
 use crate::util::{copy_to_clipboard, now_unix};
 use crate::yt::{self, FeedData, FetchSpec, Video};
 use anyhow::{bail, Result};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 use ratatui::widgets::TableState;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -21,6 +22,8 @@ const MAX_COVERS: usize = 180;
 const MAX_COVER_BYTES: usize = 24 * 1024 * 1024;
 
 const MAX_PENDING_COVERS: usize = 64;
+
+const MAX_DOWNLOAD_HISTORY: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -258,9 +261,19 @@ impl TextInput {
 #[derive(Debug)]
 pub enum Overlay {
     Search(TextInput),
-    Quality { index: usize },
+    Palette(TextInput),
+    Quality {
+        index: usize,
+    },
     Help,
     Update(Update),
+    Downloads {
+        index: usize,
+    },
+    Theme {
+        index: usize,
+        original_choice: String,
+    },
 }
 
 pub const QUALITIES: &[(&str, u32)] = &[
@@ -275,17 +288,42 @@ pub const QUALITIES: &[(&str, u32)] = &[
     ("144p", 144),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerCommand {
+    TogglePause,
+    SeekRelative(i64),
+    PreviousTrack,
+    NextTrack,
+    Stop,
+    VolumeDelta(i64),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PlayerUpdate {
+    pub position: Option<f64>,
+    pub duration: Option<f64>,
+    pub paused: Option<bool>,
+    pub index: Option<usize>,
+    pub total: Option<usize>,
+    pub volume: Option<f64>,
+    pub title: Option<String>,
+}
+
 #[derive(Debug)]
 pub enum Effect {
     Play {
         videos: Vec<Video>,
         audio: bool,
     },
+    Player(PlayerCommand),
     Download {
         job_id: u64,
         video: Video,
         audio: bool,
         height: Option<u32>,
+    },
+    CancelDownload {
+        job_id: u64,
     },
     Copy(String),
     OpenUrl(String),
@@ -302,6 +340,9 @@ pub enum Msg {
         result: Result<FeedData, String>,
     },
     Views(Vec<(String, u64)>),
+    DownloadStarted {
+        id: u64,
+    },
     DownloadProgress {
         id: u64,
         percent: u8,
@@ -312,9 +353,11 @@ pub enum Msg {
         message: String,
     },
     PlaybackDone {
+        generation: u64,
         ok: bool,
         message: String,
     },
+    PlayerUpdate(PlayerUpdate),
     Cover {
         id: String,
         result: Result<crate::thumb::CardImage, String>,
@@ -329,11 +372,51 @@ pub enum Msg {
     UpdateCheck(Option<Update>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadStatus {
+    Queued,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
 #[derive(Debug, Clone)]
 pub struct DownloadView {
     pub job_id: u64,
     pub title: String,
     pub percent: u8,
+    pub status: DownloadStatus,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NowPlaying {
+    pub title: String,
+    pub index: usize,
+    pub total: usize,
+    pub paused: bool,
+    pub position: Option<f64>,
+    pub duration: Option<f64>,
+    pub volume: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardHit {
+    pub rect: Rect,
+    pub index: usize,
+}
+
+#[derive(Debug, Clone)]
+struct UndoRemoval {
+    video: Video,
+    like: bool,
+    index: usize,
+    source: String,
+    limit: usize,
+    page: usize,
+    cookies_browser: Option<String>,
+    expires: Instant,
 }
 
 /// Where a card was removed from so a failed sync can put it back in place,
@@ -438,7 +521,11 @@ pub struct App {
     pub home_index: usize,
     pub loading: bool,
     pub loading_label: String,
-    pub download: Option<DownloadView>,
+    pub downloads: Vec<DownloadView>,
+    pub stale_notice: Option<String>,
+    pub list_view: bool,
+    pub now_playing: Option<NowPlaying>,
+    pub card_rects: Vec<CardHit>,
     pub toast: Option<Toast>,
     pub quit: bool,
     pub last_search: Option<String>,
@@ -451,10 +538,12 @@ pub struct App {
     download_id: u64,
     pending_fetch: Option<FetchSpec>,
     pending_effect: Option<Effect>,
-    pending_removal: Option<PendingCardRemoval>,
+    pending_removals: Vec<PendingCardRemoval>,
+    undo: Option<UndoRemoval>,
     pending_covers: VecDeque<CoverRequest>,
     started: Instant,
     pub theme: Theme,
+    pub theme_choice: String,
     theme_src: Option<PathBuf>,
     theme_mtime: Option<SystemTime>,
     theme_poll_at: Instant,
@@ -465,16 +554,47 @@ pub struct App {
     pub feed_last_page: bool,
 }
 
+fn no_color_env() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+}
+
+fn no_color_forced(config: &Config) -> bool {
+    config.no_color || no_color_env()
+}
+
+fn resolve_theme(choice: &str, config: &Config, config_dir: &std::path::Path) -> Theme {
+    if no_color_forced(config) {
+        Theme::no_color()
+    } else {
+        Theme::resolve(choice, config_dir)
+    }
+}
+
 impl App {
     pub fn new(paths: Paths, config: Config, store: Store) -> Self {
-        let (theme, theme_src) = match Theme::load_with_source() {
-            Some((theme, path)) => (theme, Some(path)),
-            None => (Theme::default(), None),
+        let configured = config.theme.trim().to_string();
+        let theme_choice = if !configured.is_empty() && !configured.eq_ignore_ascii_case("auto") {
+            configured
+        } else if let Some(stored) = store
+            .theme
+            .clone()
+            .filter(|choice| !choice.trim().is_empty())
+        {
+            stored
+        } else {
+            "auto".to_string()
+        };
+        let theme = resolve_theme(&theme_choice, &config, &paths.config_dir);
+        let theme_src = if no_color_forced(&config) {
+            None
+        } else {
+            theme::theme_source_for(&theme_choice, &paths.config_dir)
         };
         let theme_mtime = theme_src
             .as_ref()
             .and_then(|p| std::fs::metadata(p).ok())
             .and_then(|m| m.modified().ok());
+        let list_view = config.list_view;
         let mut app = Self {
             paths,
             config,
@@ -487,7 +607,11 @@ impl App {
             home_index: 0,
             loading: false,
             loading_label: String::new(),
-            download: None,
+            downloads: Vec::new(),
+            stale_notice: None,
+            list_view,
+            now_playing: None,
+            card_rects: Vec::new(),
             toast: None,
             quit: false,
             last_search: None,
@@ -500,10 +624,12 @@ impl App {
             download_id: 0,
             pending_fetch: None,
             pending_effect: None,
-            pending_removal: None,
+            pending_removals: Vec::new(),
+            undo: None,
             pending_covers: VecDeque::new(),
             started: Instant::now(),
             theme,
+            theme_choice,
             theme_src,
             theme_mtime,
             theme_poll_at: Instant::now(),
@@ -585,6 +711,10 @@ impl App {
         if self.covers.is_known(&id) {
             return;
         }
+        if video.is_unavailable() {
+            self.covers.mark_failed(id);
+            return;
+        }
         let Some(url) = video.thumbnail.clone() else {
             self.covers.mark_failed(id);
             return;
@@ -612,8 +742,29 @@ impl App {
 
     pub fn spinner_frame(&self, now: Instant) -> &'static str {
         const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-        let index = (now.duration_since(self.started).as_millis() / 80) as usize % FRAMES.len();
-        FRAMES[index]
+        const PLAIN: &[&str] = &["|", "/", "-", "\\"];
+        let frames = if self.config.plain_glyphs {
+            PLAIN
+        } else {
+            FRAMES
+        };
+        let index = (now.duration_since(self.started).as_millis() / 80) as usize % frames.len();
+        frames[index]
+    }
+
+    pub fn active_download(&self) -> Option<&DownloadView> {
+        self.downloads
+            .iter()
+            .find(|download| download.status == DownloadStatus::Running)
+            .or_else(|| {
+                self.downloads
+                    .iter()
+                    .find(|download| download.status == DownloadStatus::Queued)
+            })
+    }
+
+    pub fn can_undo(&self, now: Instant) -> bool {
+        self.undo.as_ref().is_some_and(|undo| now < undo.expires)
     }
 
     pub fn active_toast(&self, now: Instant) -> Option<&Toast> {
@@ -869,6 +1020,10 @@ impl App {
         let Some(video) = self.selected_video().cloned() else {
             return;
         };
+        if video.is_unavailable() {
+            self.toast_info("This video is unavailable — it is private or deleted");
+            return;
+        }
         self.store.queue_insert_next(&video);
         let _ = self.persist();
         self.sync_queue_feed();
@@ -883,6 +1038,10 @@ impl App {
         let Some(video) = self.selected_video().cloned() else {
             return;
         };
+        if video.is_unavailable() {
+            self.toast_info("This video is unavailable — it is private or deleted");
+            return;
+        }
         self.store.queue_append(&video);
         let _ = self.persist();
         self.sync_queue_feed();
@@ -956,12 +1115,35 @@ impl App {
         let Some(start) = self.table_state.selected() else {
             return;
         };
-        let videos: Vec<Video> = self.store.queue.iter().skip(start).cloned().collect();
+        let videos: Vec<Video> = self
+            .store
+            .queue
+            .iter()
+            .skip(start)
+            .filter(|video| !video.is_unavailable())
+            .cloned()
+            .collect();
         if videos.is_empty() {
+            self.toast_info("Nothing playable in this part of the queue");
             return;
         }
         if let Some(first) = videos.first() {
             self.record_watch(first);
+        }
+        self.start_playback(videos, audio);
+    }
+
+    fn start_playback(&mut self, videos: Vec<Video>, audio: bool) {
+        if let Some(first) = videos.first() {
+            self.now_playing = Some(NowPlaying {
+                title: first.title.clone(),
+                index: 0,
+                total: videos.len(),
+                paused: false,
+                position: Some(0.0),
+                duration: first.duration.map(|duration| duration as f64),
+                volume: None,
+            });
         }
         self.pending_effect = Some(Effect::Play { videos, audio });
     }
@@ -972,6 +1154,7 @@ impl App {
         self.loading = false;
         self.feed_page = 1;
         self.feed_last_page = false;
+        self.stale_notice = None;
         self.overlay = None;
         self.reset_selection();
         match self.feed.kind {
@@ -1025,6 +1208,7 @@ impl App {
             self.view = view;
             self.overlay = None;
             self.loading = false;
+            self.stale_notice = None;
             self.fetch_id = self.fetch_id.wrapping_add(1);
             self.pending_fetch = None;
             self.reset_selection();
@@ -1059,6 +1243,7 @@ impl App {
         };
         self.view = view;
         self.overlay = None;
+        self.stale_notice = None;
         self.reset_selection();
 
         let mut spec = FetchSpec::new(id, url, self.feed.title.clone());
@@ -1066,6 +1251,7 @@ impl App {
         spec.cookies_browser = self.config.cookies_browser.clone();
         spec.requires_auth = requires_auth;
         spec.cache_dir = Some(self.paths.feed_cache_dir());
+        spec.cache_ttl_secs = self.config.cache_ttl_secs;
         spec.bypass_cache = bypass_cache;
         self.pending_fetch = Some(spec);
     }
@@ -1076,6 +1262,14 @@ impl App {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
             self.quit = true;
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('d')) {
+            if matches!(self.overlay, Some(Overlay::Downloads { .. })) {
+                self.overlay = None;
+            } else {
+                self.overlay = Some(Overlay::Downloads { index: 0 });
+            }
             return;
         }
 
@@ -1094,6 +1288,10 @@ impl App {
                 self.open_search_overlay();
                 return;
             }
+            KeyCode::Char(':') => {
+                self.overlay = Some(Overlay::Palette(TextInput::default()));
+                return;
+            }
             KeyCode::Char('q') => {
                 self.quit = true;
                 return;
@@ -1105,6 +1303,23 @@ impl App {
     }
 
     fn handle_list_key(&mut self, key: KeyEvent) {
+        if self.now_playing.is_some() {
+            match key.code {
+                KeyCode::Char(' ') => return self.player_toggle_pause(),
+                KeyCode::Char(',') => return self.player_seek(-5),
+                KeyCode::Char('.') => return self.player_seek(5),
+                KeyCode::Char('[') => return self.player_step_track(false),
+                KeyCode::Char(']') => return self.player_step_track(true),
+                KeyCode::Char('x') => return self.player_stop(),
+                KeyCode::Char('-') => return self.player_volume(-5),
+                KeyCode::Char('+') | KeyCode::Char('=') => return self.player_volume(5),
+                _ => {}
+            }
+        }
+        if key.code == KeyCode::Char('U') && self.can_undo(Instant::now()) {
+            self.undo_removal();
+            return;
+        }
         if self.view == View::Home {
             if let KeyCode::Char(letter) = key.code {
                 match letter {
@@ -1176,6 +1391,8 @@ impl App {
             KeyCode::Char('d') => self.open_quality(),
             KeyCode::Char('D') => self.download_selected(true, None),
             KeyCode::Char('R') => self.refresh(),
+            KeyCode::Char('v') => self.toggle_list_view(),
+            KeyCode::Char('T') => self.open_theme_picker(),
 
             KeyCode::Char('z') => self.open_queue(),
             KeyCode::Char('X') => self.queue_selected_next(),
@@ -1257,6 +1474,101 @@ impl App {
                 }
                 _ => self.overlay = Some(Overlay::Update(update)),
             },
+            Overlay::Palette(mut input) => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let command = input.value.trim().to_string();
+                    if command.is_empty() {
+                        self.overlay = Some(Overlay::Palette(input));
+                        return;
+                    }
+                    if let Err(error) = self.run_palette(&command) {
+                        self.toast_error(error.to_string());
+                        self.overlay = Some(Overlay::Palette(input));
+                    }
+                }
+                _ => {
+                    input.handle_key(&key);
+                    self.overlay = Some(Overlay::Palette(input));
+                }
+            },
+            Overlay::Downloads { mut index } => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {}
+                KeyCode::Up | KeyCode::Char('k') => {
+                    index = index.saturating_sub(1);
+                    self.overlay = Some(Overlay::Downloads { index });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    index = (index + 1).min(self.downloads.len().saturating_sub(1));
+                    self.overlay = Some(Overlay::Downloads { index });
+                }
+                KeyCode::Char('c') | KeyCode::Delete => {
+                    if let Some(download) = self.downloads.get(index).cloned() {
+                        self.cancel_download(download.job_id);
+                    }
+                    let index = index.min(self.downloads.len().saturating_sub(1));
+                    self.overlay = Some(Overlay::Downloads { index });
+                }
+                KeyCode::Char('C') => {
+                    self.downloads.retain(|download| {
+                        matches!(
+                            download.status,
+                            DownloadStatus::Queued | DownloadStatus::Running
+                        )
+                    });
+                    self.overlay = Some(Overlay::Downloads { index: 0 });
+                }
+                _ => self.overlay = Some(Overlay::Downloads { index }),
+            },
+            Overlay::Theme {
+                mut index,
+                original_choice,
+            } => {
+                let names = theme::picker_names(&self.paths.config_dir);
+                match key.code {
+                    KeyCode::Esc => {
+                        self.apply_theme_choice(&original_choice);
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        index = index.saturating_sub(1);
+                        if let Some(name) = names.get(index) {
+                            self.apply_theme_choice(name);
+                        }
+                        self.overlay = Some(Overlay::Theme {
+                            index,
+                            original_choice,
+                        });
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        index = (index + 1).min(names.len().saturating_sub(1));
+                        if let Some(name) = names.get(index) {
+                            self.apply_theme_choice(name);
+                        }
+                        self.overlay = Some(Overlay::Theme {
+                            index,
+                            original_choice,
+                        });
+                    }
+                    KeyCode::Enter => {
+                        if let Some(name) = names.get(index).cloned() {
+                            self.apply_theme_choice(&name);
+                            self.store.theme = if name == "auto" {
+                                None
+                            } else {
+                                Some(name.clone())
+                            };
+                            let _ = self.persist();
+                            self.toast_success(format!("Theme · {name}"));
+                        }
+                    }
+                    _ => {
+                        self.overlay = Some(Overlay::Theme {
+                            index,
+                            original_choice,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -1264,33 +1576,34 @@ impl App {
         let Some(video) = self.selected_video().cloned() else {
             return;
         };
+        if video.is_unavailable() {
+            self.toast_info("This video is unavailable — it is private or deleted");
+            return;
+        }
         self.record_watch(&video);
-        self.pending_effect = Some(Effect::Play {
-            videos: vec![video],
-            audio,
-        });
+        self.start_playback(vec![video], audio);
     }
 
     fn open_quality(&mut self) {
-        if self.download.is_some() {
-            self.toast_error("A download is already running");
-            return;
-        }
-        if self.selected_video().is_none() {
+        let Some(video) = self.selected_video() else {
             self.toast_info("Nothing selected");
+            return;
+        };
+        if video.is_unavailable() {
+            self.toast_info("This video is unavailable — it is private or deleted");
             return;
         }
         self.overlay = Some(Overlay::Quality { index: 0 });
     }
 
     fn download_selected(&mut self, audio: bool, height: Option<u32>) {
-        if self.download.is_some() {
-            self.toast_error("A download is already running");
-            return;
-        }
         let Some(video) = self.selected_video().cloned() else {
             return;
         };
+        if video.is_unavailable() {
+            self.toast_info("This video is unavailable — it is private or deleted");
+            return;
+        }
         self.record_watch(&video);
         let job_id = self.begin_download(&video);
         self.pending_effect = Some(Effect::Download {
@@ -1300,11 +1613,11 @@ impl App {
             height,
         });
         let message = if audio {
-            "Downloading audio…".to_string()
+            "Queued audio download…".to_string()
         } else {
             match height {
-                Some(height) => format!("Downloading {height}p…"),
-                None => "Downloading video…".to_string(),
+                Some(height) => format!("Queued {height}p download…"),
+                None => "Queued video download…".to_string(),
             }
         };
         self.toast_info(message);
@@ -1432,8 +1745,18 @@ impl App {
             cookies_browser.as_deref(),
             &video.id,
         );
+        self.undo = Some(UndoRemoval {
+            video: video.clone(),
+            like,
+            index,
+            source: source.clone(),
+            limit,
+            page,
+            cookies_browser: cookies_browser.clone(),
+            expires: Instant::now() + TOAST_LIFETIME,
+        });
         if self.sync_enabled() {
-            self.pending_removal = Some(PendingCardRemoval {
+            self.pending_removals.push(PendingCardRemoval {
                 video_id: video.id.clone(),
                 like,
                 index,
@@ -1473,24 +1796,27 @@ impl App {
     }
 
     fn clear_pending_removal(&mut self, video_id: &str, like: bool) {
-        if self
-            .pending_removal
-            .as_ref()
-            .is_some_and(|pending| pending.video_id == video_id && pending.like == like)
-        {
-            self.pending_removal = None;
-        }
+        self.pending_removals
+            .retain(|pending| !(pending.video_id == video_id && pending.like == like));
     }
 
     /// Put a card back if YouTube rejected its removal. Returns true when a
     /// pending removal was consumed and the card is handled here.
     fn restore_removed_card(&mut self, video: &Video, like: bool) -> bool {
-        let Some(pending) = self.pending_removal.take() else {
+        let Some(position) = self
+            .pending_removals
+            .iter()
+            .position(|pending| pending.video_id == video.id && pending.like == like)
+        else {
             return false;
         };
-        if pending.video_id != video.id || pending.like != like {
-            self.pending_removal = Some(pending);
-            return false;
+        let pending = self.pending_removals.remove(position);
+        if self
+            .undo
+            .as_ref()
+            .is_some_and(|undo| undo.video.id == video.id && undo.like == like)
+        {
+            self.undo = None;
         }
         crate::yt::invalidate_cached_feed(
             &self.paths.feed_cache_dir(),
@@ -1520,11 +1846,14 @@ impl App {
         } else {
             "account_sync is off in config.toml"
         };
-        let text = if on {
+        let mut text = if on {
             format!("{added} (local · {reason})")
         } else {
             format!("{removed} (local · {reason})")
         };
+        if !on && self.can_undo(Instant::now()) {
+            text.push_str(" · U undo");
+        }
         self.toast_info(text);
     }
 
@@ -1540,7 +1869,11 @@ impl App {
             self.queue_locally(on, added, removed);
             return;
         }
-        self.toast_info("Syncing with your YouTube account…");
+        if !on && self.can_undo(Instant::now()) {
+            self.toast_info("Removed · U undo · syncing with YouTube…");
+        } else {
+            self.toast_info("Syncing with your YouTube account…");
+        }
         self.pending_effect = Some(Effect::Sync {
             video: video.clone(),
             action,
@@ -1673,6 +2006,8 @@ impl App {
         let subtitle = self.feed.subtitle.clone();
         let kind = self.feed.kind;
         let auth = self.feed.auth;
+        let keep_items =
+            page == self.feed_page && self.feed.source == url && !self.feed.items.is_empty();
 
         self.fetch_id = self.fetch_id.wrapping_add(1);
         let id = self.fetch_id;
@@ -1689,18 +2024,21 @@ impl App {
         };
         self.feed_page = page;
         self.feed_last_page = false;
-        self.feed = Feed {
-            title,
-            source: url.clone(),
-            kind,
-            subtitle,
-            items: Vec::new(),
-            notice: None,
-            auth,
-            fetched_at: 0,
-        };
+        if !keep_items {
+            self.stale_notice = None;
+            self.feed = Feed {
+                title,
+                source: url.clone(),
+                kind,
+                subtitle,
+                items: Vec::new(),
+                notice: None,
+                auth,
+                fetched_at: 0,
+            };
+            self.reset_selection();
+        }
         self.overlay = None;
-        self.reset_selection();
 
         let mut spec = FetchSpec::new(id, url, self.feed.title.clone());
         spec.limit = self.config.results;
@@ -1708,6 +2046,7 @@ impl App {
         spec.cookies_browser = self.config.cookies_browser.clone();
         spec.requires_auth = auth;
         spec.cache_dir = Some(self.paths.feed_cache_dir());
+        spec.cache_ttl_secs = self.config.cache_ttl_secs;
         spec.bypass_cache = bypass_cache;
         self.pending_fetch = Some(spec);
     }
@@ -1775,6 +2114,7 @@ impl App {
 
     fn back(&mut self) {
         self.cancel_pending_fetch();
+        self.stale_notice = None;
         if let Some(feed) = self.stack.pop() {
             self.feed = feed;
             self.overlay = None;
@@ -1800,6 +2140,8 @@ impl App {
                     return;
                 }
                 self.loading = false;
+                let previous_selection = self.table_state.selected();
+                let had_items = !self.feed.items.is_empty();
                 match result {
                     Ok(data) => {
                         self.feed.title = if matches!(self.feed.kind, FeedKind::Search) {
@@ -1836,22 +2178,67 @@ impl App {
                         };
                         self.feed.items = data.items;
                         self.feed.fetched_at = data.fetched_at;
-                        self.reset_selection();
+                        self.stale_notice = None;
+                        if self.feed_is_liked_page() {
+                            self.store.hydrate_liked(&self.feed.items);
+                            let _ = self.persist();
+                        } else if self.feed_is_watch_later_page() {
+                            self.store.hydrate_watch_later(&self.feed.items);
+                            let _ = self.persist();
+                        }
+                        if had_items && !self.feed.items.is_empty() {
+                            let last = self.feed.items.len() - 1;
+                            self.table_state
+                                .select(Some(previous_selection.unwrap_or(0).min(last)));
+                        } else {
+                            self.reset_selection();
+                        }
                         self.remember_last_feed();
                     }
                     Err(error) => {
-                        self.feed.notice = Some(error.clone());
+                        if self.feed.items.is_empty() {
+                            self.feed.notice = Some(error.clone());
+                        } else {
+                            self.stale_notice = Some(format!("Stale — refresh failed: {error}"));
+                        }
                         self.toast_error(error);
                     }
                 }
             }
+            Msg::DownloadStarted { id } => self.mark_download_started(id),
             Msg::DownloadProgress { id, percent } => self.update_download_percent(id, percent),
             Msg::DownloadDone { id, ok, message } => self.finish_download(id, ok, message),
-            Msg::PlaybackDone { ok, message } => {
+            Msg::PlaybackDone { ok, message, .. } => {
+                self.now_playing = None;
                 if ok {
                     self.toast_info(message);
                 } else {
                     self.toast_error(message);
+                }
+            }
+            Msg::PlayerUpdate(update) => {
+                if let Some(player) = self.now_playing.as_mut() {
+                    if let Some(title) = update.title {
+                        player.title = title;
+                    }
+                    if let Some(index) = update.index {
+                        player.index = index;
+                    }
+                    if let Some(total) = update.total {
+                        player.total = total.max(1);
+                    }
+                    if let Some(position) = update.position {
+                        player.position = Some(position.max(0.0));
+                    }
+                    if let Some(duration) = update.duration {
+                        player.duration = Some(duration.max(0.0));
+                    }
+                    if let Some(paused) = update.paused {
+                        player.paused = paused;
+                    }
+                    if let Some(volume) = update.volume {
+                        player.volume = Some(volume.round() as i64);
+                    }
                 }
             }
             Msg::Cover { id, result } => match result {
@@ -1906,10 +2293,47 @@ impl App {
     pub fn poll_theme(&mut self) -> bool {
         const POLL_INTERVAL: Duration = Duration::from_secs(1);
         const SCAN_INTERVAL: Duration = Duration::from_secs(10);
+        if no_color_forced(&self.config) {
+            return false;
+        }
         if self.theme_poll_at.elapsed() < POLL_INTERVAL {
             return false;
         }
         self.theme_poll_at = Instant::now();
+
+        if self.theme_choice != "auto" {
+            let source = theme::theme_source_for(&self.theme_choice, &self.paths.config_dir);
+            match source {
+                Some(path) => {
+                    let Ok(meta) = std::fs::metadata(&path) else {
+                        return false;
+                    };
+                    let mtime = meta.modified().ok();
+                    if self.theme_src.as_ref() == Some(&path) && self.theme_mtime == mtime {
+                        return false;
+                    }
+                    let theme =
+                        resolve_theme(&self.theme_choice, &self.config, &self.paths.config_dir);
+                    let changed = self.theme != theme;
+                    self.theme = theme;
+                    self.theme_src = Some(path);
+                    self.theme_mtime = mtime;
+                    return changed;
+                }
+                None => {
+                    if self.theme_src.is_none() && Theme::preset(&self.theme_choice).is_some() {
+                        return false;
+                    }
+                    let theme =
+                        resolve_theme(&self.theme_choice, &self.config, &self.paths.config_dir);
+                    let changed = self.theme != theme || self.theme_src.is_some();
+                    self.theme = theme;
+                    self.theme_src = None;
+                    self.theme_mtime = None;
+                    return changed;
+                }
+            }
+        }
 
         if let Some(src) = &self.theme_src {
             if let Ok(meta) = std::fs::metadata(src) {
@@ -1980,6 +2404,14 @@ impl App {
     }
 
     fn finish_sync(&mut self, video: &Video, like: bool, on: bool, ok: bool, message: &str) {
+        let desired = if like {
+            self.store.is_liked(&video.id)
+        } else {
+            self.store.is_watch_later(&video.id)
+        };
+        if desired != on {
+            return;
+        }
         match ok {
             true => {
                 if like {
@@ -2028,12 +2460,59 @@ impl App {
     pub fn begin_download(&mut self, video: &Video) -> u64 {
         self.download_id = self.download_id.wrapping_add(1);
         let job_id = self.download_id;
-        self.download = Some(DownloadView {
+        while self.downloads.len() >= MAX_DOWNLOAD_HISTORY {
+            let removable = self
+                .downloads
+                .iter()
+                .position(|download| {
+                    !matches!(
+                        download.status,
+                        DownloadStatus::Queued | DownloadStatus::Running
+                    )
+                })
+                .unwrap_or(0);
+            self.downloads.remove(removable);
+        }
+        self.downloads.push(DownloadView {
             job_id,
             title: video.title.clone(),
             percent: 0,
+            status: DownloadStatus::Queued,
+            message: None,
         });
         job_id
+    }
+
+    fn mark_download_started(&mut self, job_id: u64) {
+        if let Some(download) = self
+            .downloads
+            .iter_mut()
+            .find(|download| download.job_id == job_id)
+        {
+            if download.status == DownloadStatus::Queued {
+                download.status = DownloadStatus::Running;
+            }
+        }
+    }
+
+    pub fn cancel_download(&mut self, job_id: u64) {
+        let Some(download) = self
+            .downloads
+            .iter_mut()
+            .find(|download| download.job_id == job_id)
+        else {
+            return;
+        };
+        if !matches!(
+            download.status,
+            DownloadStatus::Queued | DownloadStatus::Running
+        ) {
+            return;
+        }
+        download.status = DownloadStatus::Cancelled;
+        download.message = Some("Cancelled".to_string());
+        self.pending_effect = Some(Effect::CancelDownload { job_id });
+        self.toast_info("Download cancelled");
     }
 
     pub fn record_watch(&mut self, video: &Video) {
@@ -2115,26 +2594,313 @@ impl App {
     }
 
     pub fn update_download_percent(&mut self, job_id: u64, percent: u8) {
-        if let Some(download) = self.download.as_mut() {
-            if download.job_id == job_id {
+        if let Some(download) = self
+            .downloads
+            .iter_mut()
+            .find(|download| download.job_id == job_id)
+        {
+            if matches!(
+                download.status,
+                DownloadStatus::Queued | DownloadStatus::Running
+            ) {
+                download.status = DownloadStatus::Running;
                 download.percent = percent;
             }
         }
     }
 
     pub fn finish_download(&mut self, job_id: u64, ok: bool, message: String) {
-        if self
-            .download
-            .as_ref()
-            .map(|download| download.job_id == job_id)
-            .unwrap_or(false)
+        if let Some(download) = self
+            .downloads
+            .iter_mut()
+            .find(|download| download.job_id == job_id)
         {
-            self.download = None;
+            if download.status == DownloadStatus::Cancelled {
+                return;
+            }
+            download.status = if ok {
+                DownloadStatus::Done
+            } else {
+                DownloadStatus::Failed
+            };
+            if ok {
+                download.percent = 100;
+            }
+            download.message = Some(message.clone());
         }
         if ok {
             self.toast_success(message);
         } else {
             self.toast_error(message);
+        }
+    }
+
+    fn player_command(&mut self, command: PlayerCommand) {
+        self.pending_effect = Some(Effect::Player(command));
+    }
+
+    fn player_toggle_pause(&mut self) {
+        if let Some(player) = self.now_playing.as_mut() {
+            player.paused = !player.paused;
+        }
+        self.player_command(PlayerCommand::TogglePause);
+    }
+
+    fn player_seek(&mut self, seconds: i64) {
+        if let Some(player) = self.now_playing.as_mut() {
+            if let Some(position) = player.position {
+                let upper = player.duration.unwrap_or(f64::MAX);
+                player.position = Some((position + seconds as f64).clamp(0.0, upper));
+            }
+        }
+        self.player_command(PlayerCommand::SeekRelative(seconds));
+    }
+
+    fn player_step_track(&mut self, forward: bool) {
+        let Some(player) = self.now_playing.as_mut() else {
+            return;
+        };
+        if player.total <= 1 {
+            self.toast_info("Only one track in this playback");
+            return;
+        }
+        if forward {
+            if player.index + 1 >= player.total {
+                self.toast_info("Last track");
+                return;
+            }
+            player.index += 1;
+            self.player_command(PlayerCommand::NextTrack);
+        } else {
+            if player.index == 0 {
+                self.toast_info("First track");
+                return;
+            }
+            player.index -= 1;
+            self.player_command(PlayerCommand::PreviousTrack);
+        }
+    }
+
+    fn player_stop(&mut self) {
+        self.now_playing = None;
+        self.player_command(PlayerCommand::Stop);
+        self.toast_info("Stopped playback");
+    }
+
+    fn player_volume(&mut self, delta: i64) {
+        if let Some(player) = self.now_playing.as_mut() {
+            let next = (player.volume.unwrap_or(100) + delta).clamp(0, 130);
+            player.volume = Some(next);
+        }
+        self.player_command(PlayerCommand::VolumeDelta(delta));
+    }
+
+    fn undo_removal(&mut self) {
+        let Some(undo) = self.undo.take() else {
+            self.toast_info("Nothing to undo");
+            return;
+        };
+        if Instant::now() >= undo.expires {
+            self.toast_info("Nothing to undo");
+            return;
+        }
+        if undo.like {
+            self.store.set_like(&undo.video, true);
+        } else {
+            self.store.set_watch_later(&undo.video, true);
+        }
+        let _ = self.persist();
+        self.clear_pending_removal(&undo.video.id, undo.like);
+        crate::yt::invalidate_cached_feed(
+            &self.paths.feed_cache_dir(),
+            &undo.source,
+            undo.limit,
+            undo.page,
+            undo.cookies_browser.as_deref(),
+        );
+        let on_target_page = if undo.like {
+            self.feed_is_liked_page()
+        } else {
+            self.feed_is_watch_later_page()
+        };
+        if on_target_page
+            && self.feed.source == undo.source
+            && self.feed_page == undo.page
+            && !self.feed.items.iter().any(|item| item.id == undo.video.id)
+        {
+            let index = undo.index.min(self.feed.items.len());
+            self.feed.items.insert(index, undo.video.clone());
+            self.refresh_removed_feed_meta(undo.like);
+            self.table_state.select(Some(index));
+        }
+        if self.sync_enabled() {
+            let action = if undo.like {
+                SyncAction::Like {
+                    video_id: undo.video.id.clone(),
+                    on: true,
+                }
+            } else {
+                SyncAction::WatchLater {
+                    video_id: undo.video.id.clone(),
+                    add: true,
+                }
+            };
+            self.dispatch_sync(&undo.video, action, true, "Restored", "Restored");
+            self.toast_info("Restored · syncing with YouTube…");
+        } else {
+            self.toast_success("Restored the removed card");
+        }
+    }
+
+    fn toggle_list_view(&mut self) {
+        self.list_view = !self.list_view;
+        let message = if self.list_view {
+            "List view"
+        } else {
+            "Card grid"
+        };
+        self.toast_info(message);
+    }
+
+    fn open_theme_picker(&mut self) {
+        let names = theme::picker_names(&self.paths.config_dir);
+        let index = names
+            .iter()
+            .position(|name| name == &self.theme_choice)
+            .unwrap_or(0);
+        self.overlay = Some(Overlay::Theme {
+            index,
+            original_choice: self.theme_choice.clone(),
+        });
+    }
+
+    fn apply_theme_choice(&mut self, choice: &str) {
+        let choice = choice.trim();
+        let choice = if choice.is_empty() { "auto" } else { choice };
+        self.theme_choice = choice.to_string();
+        self.theme = resolve_theme(choice, &self.config, &self.paths.config_dir);
+        if no_color_forced(&self.config) {
+            self.theme_src = None;
+            self.theme_mtime = None;
+        } else {
+            let source = theme::theme_source_for(choice, &self.paths.config_dir);
+            self.theme_mtime = source
+                .as_ref()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .and_then(|meta| meta.modified().ok());
+            self.theme_src = source;
+        }
+        self.theme_scan_at = Instant::now();
+    }
+
+    fn theme_choice_exists(&self, choice: &str) -> bool {
+        let choice = choice.trim();
+        if choice.eq_ignore_ascii_case("auto") || Theme::preset(choice).is_some() {
+            return true;
+        }
+        let path = theme::custom_theme_path(choice, &self.paths.config_dir);
+        path.is_file()
+    }
+
+    fn run_palette(&mut self, input: &str) -> Result<()> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            bail!("Type a command, e.g. theme nord, list, downloads");
+        }
+        let mut parts = trimmed.split_whitespace();
+        let command = parts.next().unwrap_or("").to_ascii_lowercase();
+        let rest = parts.collect::<Vec<_>>().join(" ");
+        match command.as_str() {
+            "theme" => {
+                if rest.is_empty() {
+                    bail!("Usage: theme <auto|preset|custom|path>");
+                }
+                if !self.theme_choice_exists(&rest) {
+                    bail!("Unknown theme: {rest}");
+                }
+                self.apply_theme_choice(&rest);
+                self.store.theme = if rest.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    Some(rest.clone())
+                };
+                let _ = self.persist();
+                self.toast_success(format!("Theme · {rest}"));
+            }
+            "theme-picker" | "themes" => self.open_theme_picker(),
+            "list" | "list-view" => {
+                self.list_view = true;
+                self.toast_info("List view");
+            }
+            "grid" | "cards" => {
+                self.list_view = false;
+                self.toast_info("Card grid");
+            }
+            "columns" => {
+                let columns: usize = rest
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("Usage: columns <0-8> (0 fits the terminal)"))?;
+                self.config.grid_columns = columns.min(8);
+                self.toast_info(format!(
+                    "Grid columns: {}",
+                    if self.config.grid_columns == 0 {
+                        "auto".to_string()
+                    } else {
+                        self.config.grid_columns.to_string()
+                    }
+                ));
+            }
+            "downloads" | "dl" => self.overlay = Some(Overlay::Downloads { index: 0 }),
+            "search" | "s" => {
+                let mut field = TextInput::default();
+                if !rest.is_empty() {
+                    field.value = rest;
+                    field.cursor = field.char_count();
+                }
+                self.overlay = Some(Overlay::Search(field));
+            }
+            "url" | "open" => self.start_url(&rest)?,
+            "saved" => self.show_saved(false),
+            "history" => self.show_history(false),
+            "queue" => self.open_queue(),
+            "watchlater" | "watch-later" | "wl" => self.open_home_item_by_key("w"),
+            "liked" => self.open_home_item_by_key("l"),
+            "subscriptions" | "subs" => self.open_home_item_by_key("u"),
+            "feeds" | "home" => {
+                self.view = View::Home;
+            }
+            "refresh" | "r" => self.refresh(),
+            "undo" => self.undo_removal(),
+            "help" | "?" => self.overlay = Some(Overlay::Help),
+            "quality" => self.open_quality(),
+            "quit" | "q" => self.quit = true,
+            _ => bail!("Unknown command: {command}"),
+        }
+        Ok(())
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if !self.config.mouse {
+            return;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollDown if self.overlay.is_none() => {
+                self.move_selection_grid(0, 1);
+            }
+            MouseEventKind::ScrollUp if self.overlay.is_none() => {
+                self.move_selection_grid(0, -1);
+            }
+            MouseEventKind::Down(MouseButton::Left) if self.overlay.is_none() => {
+                if let Some(hit) = self.card_rects.iter().find(|hit| {
+                    mouse.column >= hit.rect.x
+                        && mouse.column < hit.rect.right()
+                        && mouse.row >= hit.rect.y
+                        && mouse.row < hit.rect.bottom()
+                }) {
+                    self.table_state.select(Some(hit.index));
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -2212,6 +2978,7 @@ mod tests {
     fn playback_done_reports_success_and_failure_as_toasts() {
         let mut app = app();
         app.handle_msg(Msg::PlaybackDone {
+            generation: 0,
             ok: true,
             message: "Finished · Video 0".into(),
         });
@@ -2220,6 +2987,7 @@ mod tests {
         assert_eq!(toast.text, "Finished · Video 0");
 
         app.handle_msg(Msg::PlaybackDone {
+            generation: 0,
             ok: false,
             message: "Video 0: player exited".into(),
         });
@@ -2900,5 +3668,247 @@ mod tests {
         app.handle_key(key(KeyCode::Esc));
         assert!(app.overlay.is_none());
         assert!(app.take_effect().is_none());
+    }
+
+    #[test]
+    fn refresh_failure_keeps_items_and_shows_stale_notice() {
+        let mut app = app();
+        app.feed = watch_later_feed();
+        app.feed.items = videos(2);
+        app.refetch_page(1, true);
+        assert_eq!(app.feed.items.len(), 2, "same-page refresh keeps the feed");
+        let spec = app.pending_fetch.take().expect("refresh queued a fetch");
+        assert!(spec.bypass_cache);
+
+        app.fetch_id = spec.id;
+        app.handle_msg(Msg::Feed {
+            id: spec.id,
+            result: Err("yt-dlp is missing".into()),
+        });
+        assert_eq!(app.feed.items.len(), 2, "items survive the failure");
+        assert!(app.stale_notice.as_deref().unwrap_or("").contains("Stale"));
+
+        let data = FeedData {
+            title: "Watch later videos".into(),
+            source: "https://www.youtube.com/playlist?list=WL".into(),
+            items: videos(2),
+            fetched_at: 0,
+        };
+        app.fetch_id = spec.id;
+        app.handle_msg(Msg::Feed {
+            id: spec.id,
+            result: Ok(data),
+        });
+        assert_eq!(app.feed.items.len(), 2);
+        assert!(
+            app.stale_notice.is_none(),
+            "success clears the stale notice"
+        );
+    }
+
+    #[test]
+    fn undo_restores_a_removed_watch_later_card() {
+        let mut app = watch_later_page(3);
+        app.config.cookies_browser = None;
+        app.table_state.select(Some(1));
+        app.handle_key(key(KeyCode::Char('w')));
+
+        assert_eq!(feed_ids(&app), ["v0", "v2"]);
+        assert!(app.undo.is_some());
+        app.undo_removal();
+
+        assert_eq!(feed_ids(&app), ["v0", "v1", "v2"]);
+        assert!(app.store.is_watch_later("v1"));
+        assert!(app.undo.is_none());
+    }
+
+    #[test]
+    fn unavailable_videos_block_play_and_queue_actions() {
+        let mut app = app();
+        app.feed = search_feed();
+        app.feed.items[0].title = "[Private video]".into();
+        app.table_state.select(Some(0));
+
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.take_effect().is_none(), "private videos cannot play");
+        assert!(app.now_playing.is_none());
+
+        app.handle_key(key(KeyCode::Char('X')));
+        assert_eq!(
+            app.store
+                .queue
+                .iter()
+                .map(|video| video.id.as_str())
+                .collect::<Vec<_>>(),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn list_view_toggles_with_v() {
+        let mut app = app();
+        assert!(!app.list_view);
+        app.handle_key(key(KeyCode::Char('v')));
+        assert!(app.list_view);
+        app.handle_key(key(KeyCode::Char('v')));
+        assert!(!app.list_view);
+    }
+
+    #[test]
+    fn palette_list_command_enables_list_view() {
+        let mut app = app();
+        app.handle_key(key(KeyCode::Char(':')));
+        match app.overlay.as_mut() {
+            Some(Overlay::Palette(input)) => {
+                input.insert_str("list");
+            }
+            other => panic!("expected palette, got {other:?}"),
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.list_view, "the :list command must toggle list view");
+    }
+
+    #[test]
+    fn no_color_config_forces_the_monochrome_theme() {
+        let root = std::env::temp_dir().join(format!("utui-no-color-{}", std::process::id()));
+        let paths = crate::config::Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        let config = crate::config::Config {
+            no_color: true,
+            ..crate::config::Config::default()
+        };
+        let app = App::new(paths, config, crate::store::Store::default());
+        assert!(app.theme.mono);
+    }
+
+    #[test]
+    fn stored_theme_choice_is_used() {
+        let root = std::env::temp_dir().join(format!("utui-theme-choice-{}", std::process::id()));
+        let paths = crate::config::Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            cache_dir: root.join("cache"),
+        };
+        let store = Store {
+            theme: Some("mono".into()),
+            ..Store::default()
+        };
+        let app = App::new(paths, Config::default(), store);
+        assert!(app.theme.mono);
+        assert_eq!(app.theme_choice, "mono");
+    }
+
+    #[test]
+    fn feed_results_hydrate_liked_membership() {
+        let mut app = app();
+        app.config.cookies_browser = Some("firefox".into());
+        app.feed = watch_later_feed();
+        app.feed.items = videos(2);
+        app.fetch_id = 1;
+        let data = FeedData {
+            title: "Watch later videos".into(),
+            source: "https://www.youtube.com/playlist?list=LL".into(),
+            items: videos(2),
+            fetched_at: 0,
+        };
+        app.feed.source = data.source.clone();
+        app.handle_msg(Msg::Feed {
+            id: 1,
+            result: Ok(data),
+        });
+        assert_eq!(app.store.liked.len(), 2);
+        assert!(app.store.is_liked("v0"));
+    }
+
+    #[test]
+    fn downloads_queue_and_report_progress() {
+        let mut app = app();
+        let video = videos(1)[0].clone();
+        let job_id = app.begin_download(&video);
+        assert_eq!(app.downloads.len(), 1);
+        assert_eq!(app.downloads[0].status, DownloadStatus::Queued);
+        app.handle_msg(Msg::DownloadStarted { id: job_id });
+        app.handle_msg(Msg::DownloadProgress {
+            id: job_id,
+            percent: 42,
+        });
+        assert_eq!(app.downloads[0].percent, 42);
+        assert_eq!(app.downloads[0].status, DownloadStatus::Running);
+        app.handle_msg(Msg::DownloadDone {
+            id: job_id,
+            ok: true,
+            message: "Downloaded to /tmp".into(),
+        });
+        assert_eq!(app.downloads[0].status, DownloadStatus::Done);
+        assert_eq!(
+            app.downloads[0].message.as_deref(),
+            Some("Downloaded to /tmp")
+        );
+    }
+
+    #[test]
+    fn player_commands_queue_effects_and_adjust_state() {
+        let mut app = app();
+        app.now_playing = Some(NowPlaying {
+            title: "clip".into(),
+            index: 0,
+            total: 2,
+            paused: false,
+            position: Some(0.0),
+            duration: Some(60.0),
+            volume: Some(50),
+        });
+        app.player_toggle_pause();
+        assert!(matches!(
+            app.take_effect(),
+            Some(Effect::Player(PlayerCommand::TogglePause))
+        ));
+        assert!(app.now_playing.as_ref().unwrap().paused);
+
+        app.player_seek(5);
+        assert!(matches!(
+            app.take_effect(),
+            Some(Effect::Player(PlayerCommand::SeekRelative(5)))
+        ));
+        assert_eq!(app.now_playing.as_ref().unwrap().position, Some(5.0));
+
+        app.player_step_track(true);
+        assert!(matches!(
+            app.take_effect(),
+            Some(Effect::Player(PlayerCommand::NextTrack))
+        ));
+        assert_eq!(app.now_playing.as_ref().unwrap().index, 1);
+
+        app.player_volume(10);
+        assert!(matches!(
+            app.take_effect(),
+            Some(Effect::Player(PlayerCommand::VolumeDelta(10)))
+        ));
+        assert_eq!(app.now_playing.as_ref().unwrap().volume, Some(60));
+
+        app.player_stop();
+        assert!(matches!(
+            app.take_effect(),
+            Some(Effect::Player(PlayerCommand::Stop))
+        ));
+        assert!(app.now_playing.is_none());
+    }
+
+    #[test]
+    fn cancel_download_marks_the_job_cancelled() {
+        let mut app = app();
+        let video = videos(1)[0].clone();
+        let job_id = app.begin_download(&video);
+        app.handle_msg(Msg::DownloadStarted { id: job_id });
+        app.cancel_download(job_id);
+        assert_eq!(app.downloads[0].status, DownloadStatus::Cancelled);
+        assert_eq!(app.downloads[0].message.as_deref(), Some("Cancelled"));
+        assert!(matches!(
+            app.take_effect(),
+            Some(Effect::CancelDownload { job_id: id }) if id == job_id
+        ));
     }
 }

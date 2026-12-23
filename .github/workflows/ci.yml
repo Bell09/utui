@@ -32,7 +32,13 @@ jobs:
         run: cargo test --locked --all-targets
 
       - name: Run Clippy
-        run: cargo clippy --locked --all-targets --all-features
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Build release binary
         run: cargo build --locked --release
+
+      - name: Install pyte
+        run: python3 -m pip install pyte
+
+      - name: Run PTY smoke tests
+        run: UTUI_BIN=target/release/utui python3 tests/pty/test_tui.py

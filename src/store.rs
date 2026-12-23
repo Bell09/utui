@@ -9,6 +9,7 @@ const MAX_SAVED: usize = 1_000;
 const MAX_HISTORY: usize = 250;
 const MAX_SEARCHES: usize = 60;
 const MAX_QUEUE: usize = 250;
+pub const STATE_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -28,6 +29,7 @@ pub struct RememberedFeed {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Store {
+    pub schema_version: u32,
     pub saved: Vec<Video>,
     pub liked: Vec<Video>,
     pub watch_later: Vec<Video>,
@@ -36,6 +38,8 @@ pub struct Store {
     pub search_history: Vec<String>,
     pub last_feed: Option<RememberedFeed>,
     pub last_update_check: Option<i64>,
+    /// Theme chosen from the picker or palette; overrides `auto` on the next start.
+    pub theme: Option<String>,
 }
 
 impl Store {
@@ -58,6 +62,7 @@ impl Store {
     }
 
     pub fn normalize(&mut self) {
+        self.schema_version = STATE_SCHEMA_VERSION;
         deduplicate_videos(&mut self.saved);
         self.saved.truncate(MAX_SAVED);
         deduplicate_videos(&mut self.liked);
@@ -121,6 +126,17 @@ impl Store {
         }
     }
 
+    /// Merge membership discovered from an authenticated feed into the local
+    /// mirror so cards and toggles elsewhere know these videos are already
+    /// liked or in Watch Later.
+    pub fn hydrate_liked(&mut self, items: &[Video]) {
+        merge_membership(&mut self.liked, items, MAX_SAVED);
+    }
+
+    pub fn hydrate_watch_later(&mut self, items: &[Video]) {
+        merge_membership(&mut self.watch_later, items, MAX_SAVED);
+    }
+
     pub fn set_watch_later(&mut self, video: &Video, on: bool) {
         self.watch_later.retain(|queued| queued.id != video.id);
         if on {
@@ -155,6 +171,20 @@ impl Store {
     pub fn recall_search(&self, input: &str) -> String {
         resolve_recall(input, &self.search_history)
     }
+}
+
+fn merge_membership(target: &mut Vec<Video>, items: &[Video], max: usize) {
+    let mut known: std::collections::HashSet<String> =
+        target.iter().map(|video| video.id.clone()).collect();
+    for video in items {
+        if video.is_unavailable() {
+            continue;
+        }
+        if known.insert(video.id.clone()) {
+            target.push(video.clone());
+        }
+    }
+    target.truncate(max);
 }
 
 pub fn resolve_recall(input: &str, history: &[String]) -> String {
@@ -323,6 +353,49 @@ mod tests {
         store.normalize();
         assert_eq!(store.queue.len(), MAX_QUEUE);
         assert_eq!(store.queue[0].id, "v0", "normalize only truncates the tail");
+    }
+
+    #[test]
+    fn hydrating_merges_remote_membership_without_duplicates() {
+        let mut store = Store::default();
+        let a = Video {
+            id: "a".into(),
+            title: "A".into(),
+            ..Video::default()
+        };
+        let b = Video {
+            id: "b".into(),
+            title: "B".into(),
+            ..Video::default()
+        };
+        let private = Video {
+            id: "p".into(),
+            title: "[Private video]".into(),
+            ..Video::default()
+        };
+        store.set_like(&a, true);
+        store.hydrate_liked(&[a.clone(), b.clone(), private]);
+        assert_eq!(
+            store
+                .liked
+                .iter()
+                .map(|v| v.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        store.hydrate_liked(&[a, b]);
+        assert_eq!(store.liked.len(), 2);
+    }
+
+    #[test]
+    fn state_has_a_schema_version() {
+        let old: Store = serde_json::from_str(r#"{"saved":[]}"#).unwrap();
+        assert_eq!(old.schema_version, 0);
+        let mut normalized = old;
+        normalized.normalize();
+        assert_eq!(normalized.schema_version, STATE_SCHEMA_VERSION);
+        let raw = serde_json::to_string(&normalized).unwrap();
+        assert!(raw.contains("\"schema_version\":1"));
     }
 
     #[test]

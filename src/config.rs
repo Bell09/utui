@@ -92,6 +92,20 @@ pub struct Config {
     pub cookies_browser: Option<String>,
     pub account_sync: bool,
     pub update_check: bool,
+    /// Seconds a fetched feed stays fresh in the cache; 0 disables reading it.
+    pub cache_ttl_secs: u64,
+    /// Start in the compact list instead of the cover grid.
+    pub list_view: bool,
+    /// Fixed number of grid columns (0 = fit the terminal width).
+    pub grid_columns: usize,
+    /// Capture mouse clicks and wheel scrolling in the terminal.
+    pub mouse: bool,
+    /// Theme name (`auto`, `default`, presets) or path to a theme TOML file.
+    pub theme: String,
+    /// Draw ASCII-only rules and markers instead of the decorative glyphs.
+    pub plain_glyphs: bool,
+    /// Render without colour (also implied by the NO_COLOR environment variable).
+    pub no_color: bool,
 }
 
 impl Default for Config {
@@ -118,6 +132,13 @@ impl Default for Config {
             cookies_browser: None,
             account_sync: true,
             update_check: true,
+            cache_ttl_secs: 600,
+            list_view: false,
+            grid_columns: 0,
+            mouse: false,
+            theme: "auto".to_string(),
+            plain_glyphs: false,
+            no_color: false,
         }
     }
 }
@@ -168,6 +189,12 @@ impl Config {
         if self.download_dir.as_os_str().is_empty() {
             self.download_dir = Self::default().download_dir;
         }
+        self.cache_ttl_secs = self.cache_ttl_secs.min(86_400);
+        self.grid_columns = self.grid_columns.min(8);
+        self.theme = self.theme.trim().to_string();
+        if self.theme.is_empty() {
+            self.theme = "auto".to_string();
+        }
     }
     pub fn download_video_dir(&self) -> PathBuf {
         self.download_dir.join("video")
@@ -212,6 +239,34 @@ fn annotate(body: &str) -> String {
         (
             "update_check =",
             "# Check GitHub for a newer release once a day (never auto-downloads).",
+        ),
+        (
+            "cache_ttl_secs =",
+            "# Seconds a cached feed stays fresh; 0 disables the feed cache.",
+        ),
+        (
+            "list_view =",
+            "# Start in the compact list view instead of the cover grid.",
+        ),
+        (
+            "grid_columns =",
+            "# Fixed grid columns (0 = fit the terminal width, max 8).",
+        ),
+        (
+            "mouse =",
+            "# Capture mouse clicks and wheel scrolling inside the terminal.",
+        ),
+        (
+            "theme =",
+            "# `auto`, `default`, a built-in theme name, or a theme TOML path.",
+        ),
+        (
+            "plain_glyphs =",
+            "# Use ASCII rules and markers for terminals with limited glyphs.",
+        ),
+        (
+            "no_color =",
+            "# Disable colour output (also implied by NO_COLOR).",
         ),
     ];
     let mut out = String::with_capacity(body.len() + 640);
@@ -273,6 +328,22 @@ mod tests {
         };
         config.normalize();
         assert_eq!(config.playback_height, 0);
+    }
+
+    #[test]
+    fn cache_ttl_columns_and_theme_normalize() {
+        let mut config = Config {
+            cache_ttl_secs: 99_999,
+            grid_columns: 99,
+            theme: "  ".into(),
+            list_view: true,
+            ..Config::default()
+        };
+        config.normalize();
+        assert_eq!(config.cache_ttl_secs, 86_400);
+        assert_eq!(config.grid_columns, 8);
+        assert_eq!(config.theme, "auto");
+        assert!(config.list_view);
     }
 
     #[test]

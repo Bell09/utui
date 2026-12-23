@@ -1,5 +1,6 @@
 use crate::app::{
-    visible_home_items, App, FeedKind, HomeItem, Overlay, ToastKind, View, QUALITIES,
+    visible_home_items, App, CardHit, DownloadStatus, FeedKind, HomeItem, Overlay, ToastKind, View,
+    QUALITIES,
 };
 use crate::covers::Cover;
 use crate::theme::Theme;
@@ -26,23 +27,28 @@ fn flip_rule(s: &str) -> String {
 pub fn draw(frame: &mut Frame, app: &mut App, now: Instant) {
     let area = frame.area();
     app.kitty_covers.begin_frame((area.width, area.height));
+    let now_rows = usize::from(app.now_playing.is_some());
     let layout = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(0),
+        Constraint::Length(now_rows as u16),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
     .split(area);
 
     draw_search(frame, layout[0], app);
-    draw_rule(frame, layout[1], &app.theme);
+    draw_rule(frame, layout[1], app);
     match app.view {
         View::Home => draw_home(frame, layout[2], app, now),
         View::Browse => draw_browse(frame, layout[2], app, now),
     }
-    draw_bottom_rule(frame, layout[3], app);
-    draw_status(frame, layout[4], app, now);
+    if now_rows == 1 {
+        draw_now_playing(frame, layout[3], app);
+    }
+    draw_bottom_rule(frame, layout[4], app);
+    draw_status(frame, layout[5], app, now);
 
     if let Some(overlay) = &app.overlay {
         draw_overlay(frame, area, app, overlay);
@@ -69,7 +75,11 @@ fn draw_home_menu(frame: &mut Frame, area: Rect, app: &mut App) {
     let mut spans: Vec<Span<'static>> = Vec::new();
     for (index, item) in items.iter().enumerate() {
         if index > 0 {
-            let mark = BAR_MARKS[(index - 1) % BAR_MARKS.len()];
+            let mark = if app.config.plain_glyphs {
+                "/"
+            } else {
+                BAR_MARKS[(index - 1) % BAR_MARKS.len()]
+            };
             spans.push(Span::styled(
                 format!(" {mark} "),
                 Style::default().fg(app.theme.muted),
@@ -117,8 +127,18 @@ struct CardGrid {
     x: u16,
 }
 
+#[cfg(test)]
 fn card_grid(area: Rect) -> CardGrid {
-    let columns = usize::from((area.width / MIN_CARD_SLOT).clamp(1, GRID_COLUMNS as u16));
+    card_grid_with(area, 0)
+}
+
+fn card_grid_with(area: Rect, fixed_columns: usize) -> CardGrid {
+    let fit = usize::from((area.width / MIN_CARD_SLOT).clamp(1, GRID_COLUMNS as u16));
+    let columns = if fixed_columns == 0 {
+        fit
+    } else {
+        fixed_columns.clamp(1, GRID_COLUMNS).min(fit)
+    };
     let slot = area.width / columns as u16;
     let art_cols = slot.saturating_sub(CARD_GAP_X).max(4);
     let art_rows = ((u32::from(art_cols) * u32::from(CARD_ART_ROWS) + u32::from(CARD_ART_COLS) / 2)
@@ -135,12 +155,38 @@ fn card_grid(area: Rect) -> CardGrid {
 }
 
 fn draw_feed_content(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
+    app.card_rects.clear();
     draw_cards(frame, area, app, now);
 }
 
 fn feed_banner(frame: &mut Frame, area: Rect, app: &App) -> Rect {
-    if app.feed_page > 1 {
-        let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
+    let stale = app.stale_notice.is_some();
+    let paged = app.feed_page > 1;
+    let queue = app.feed.kind == FeedKind::Queue;
+    if !stale && !paged && !queue {
+        return area;
+    }
+    let rows = Layout::vertical([
+        Constraint::Length(u16::from(stale)),
+        Constraint::Length(u16::from(paged || queue)),
+        Constraint::Min(0),
+    ])
+    .split(area);
+    let dot = if app.config.plain_glyphs {
+        " - "
+    } else {
+        " · "
+    };
+    if let Some(notice) = &app.stale_notice {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate(notice, usize::from(area.width)),
+                Style::default().fg(app.theme.warn),
+            ))),
+            rows[0],
+        );
+    }
+    if paged {
         let banner = Line::from(vec![
             Span::styled(" page ", Style::default().fg(app.theme.muted)),
             Span::styled(
@@ -149,26 +195,30 @@ fn feed_banner(frame: &mut Frame, area: Rect, app: &App) -> Rect {
                     .fg(app.theme.accent)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  n next · p prev", Style::default().fg(app.theme.muted)),
+            Span::styled(
+                format!("  n next{dot}p prev"),
+                Style::default().fg(app.theme.muted),
+            ),
         ]);
-        frame.render_widget(Paragraph::new(banner), rows[0]);
-        rows[1]
-    } else if app.feed.kind == FeedKind::Queue {
-        let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
+        frame.render_widget(Paragraph::new(banner), rows[1]);
+    } else if queue {
+        let enter = if app.config.plain_glyphs {
+            "enter"
+        } else {
+            "↵"
+        };
         let banner = Line::from(vec![
             Span::styled(" queue ", Style::default().fg(app.theme.muted)),
             Span::styled("J/K", Style::default().fg(app.theme.accent)),
             Span::styled(" move  ", Style::default().fg(app.theme.muted)),
             Span::styled("d", Style::default().fg(app.theme.accent)),
             Span::styled(" remove  ", Style::default().fg(app.theme.muted)),
-            Span::styled("↵", Style::default().fg(app.theme.accent)),
+            Span::styled(enter, Style::default().fg(app.theme.accent)),
             Span::styled(" play from here", Style::default().fg(app.theme.muted)),
         ]);
-        frame.render_widget(Paragraph::new(banner), rows[0]);
-        rows[1]
-    } else {
-        area
+        frame.render_widget(Paragraph::new(banner), rows[1]);
     }
+    rows[2]
 }
 
 fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
@@ -177,13 +227,17 @@ fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
         draw_empty(frame, area, app, now);
         return;
     }
+    if app.list_view {
+        draw_list(frame, area, app, now);
+        return;
+    }
     let area = Rect {
         y: area.y.saturating_add(GRID_PAD_TOP),
         height: area.height.saturating_sub(GRID_PAD_TOP),
         ..area
     };
 
-    let grid = card_grid(area);
+    let grid = card_grid_with(area, app.config.grid_columns);
     app.grid_columns = grid.columns;
     let total_rows = app.feed.items.len().div_ceil(grid.columns);
     let visible_rows = usize::from((area.height / grid.row_stride).max(1));
@@ -202,6 +256,7 @@ fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
     let show_art = app.overlay.is_none();
     let mut wanted: Vec<usize> = Vec::new();
     let mut kitty: Vec<(u32, std::sync::Arc<Vec<u8>>, u16, u16)> = Vec::new();
+    let mut hits: Vec<CardHit> = Vec::new();
 
     {
         let view = &*app;
@@ -223,22 +278,39 @@ fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
 
                 let art = Rect::new(x, y, grid.art_cols, grid.art_rows).intersection(area);
                 if !art.is_empty() {
-                    match view.covers.cover(&video.id) {
-                        Some(Cover::Blocks(image)) => draw_cover(frame, art, image),
-                        Some(Cover::Kitty(cover)) if view.kitty_art => {
-                            frame.render_widget(Clear, art);
-                            if show_art && art.width == grid.art_cols && art.height == grid.art_rows
-                            {
-                                kitty.push((cover.id, cover.png.clone(), art.x, art.y));
+                    if video.is_unavailable() {
+                        let label = "[ private ]";
+                        let row =
+                            Rect::new(art.x, art.y + art.height / 2, art.width, 1.min(art.height));
+                        frame.render_widget(
+                            Paragraph::new(Line::from(Span::styled(
+                                truncate(label, usize::from(art.width)),
+                                Style::default().fg(view.theme.error),
+                            ))),
+                            row,
+                        );
+                    } else {
+                        match view.covers.cover(&video.id) {
+                            Some(Cover::Blocks(image)) => draw_cover(frame, art, image),
+                            Some(Cover::Kitty(cover)) if view.kitty_art => {
+                                frame.render_widget(Clear, art);
+                                if show_art
+                                    && art.width == grid.art_cols
+                                    && art.height == grid.art_rows
+                                {
+                                    kitty.push((cover.id, cover.png.clone(), art.x, art.y));
+                                }
                             }
-                        }
-                        Some(Cover::Kitty(_)) => frame.render_widget(Clear, art),
-                        None => {
-                            let mark = Rect::new(x, y, 1, 1).intersection(area);
-                            frame.render_widget(
-                                Paragraph::new("▧").style(Style::default().fg(view.theme.muted)),
-                                mark,
-                            );
+                            Some(Cover::Kitty(_)) => frame.render_widget(Clear, art),
+                            None => {
+                                let mark = Rect::new(x, y, 1, 1).intersection(area);
+                                let glyph = if view.config.plain_glyphs { "?" } else { "▧" };
+                                frame.render_widget(
+                                    Paragraph::new(glyph)
+                                        .style(Style::default().fg(view.theme.muted)),
+                                    mark,
+                                );
+                            }
                         }
                     }
                 }
@@ -263,10 +335,17 @@ fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
                         meta,
                     );
                 }
-                wanted.push(index);
+                let hit = Rect::new(x, y, grid.art_cols, grid.art_rows + 2).intersection(area);
+                if !hit.is_empty() {
+                    hits.push(CardHit { rect: hit, index });
+                }
+                if !video.is_unavailable() {
+                    wanted.push(index);
+                }
             }
         }
     }
+    app.card_rects = hits;
 
     for (id, png, x, y) in kitty {
         app.kitty_covers
@@ -278,11 +357,145 @@ fn draw_cards(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
     }
 }
 
+fn list_row(
+    app: &App,
+    video: &Video,
+    number: usize,
+    show_views: bool,
+    width: u16,
+    selected: bool,
+) -> Line<'static> {
+    let plain = app.config.plain_glyphs;
+    let muted = if selected {
+        Style::default()
+    } else {
+        Style::default().fg(app.theme.muted)
+    };
+    let title_style = if selected {
+        Style::default()
+    } else {
+        Style::default().fg(app.theme.text)
+    };
+    let mut spans = vec![
+        Span::styled(format!("{number:>3} "), muted),
+        Span::styled(String::new(), title_style),
+    ];
+
+    let mut badges: Vec<(&'static str, Color)> = Vec::new();
+    if video.is_live() {
+        badges.push((" live", app.theme.error));
+    }
+    if video.is_unavailable() {
+        badges.push((if plain { " private" } else { " ⚠" }, app.theme.error));
+    }
+    if app.store.is_liked(&video.id) {
+        badges.push((if plain { " L" } else { " ♥" }, app.theme.error));
+    }
+    if app.store.is_watch_later(&video.id) {
+        badges.push((if plain { " W" } else { " »" }, app.theme.warn));
+    }
+    if app.store.is_saved(&video.id) {
+        badges.push((if plain { " S" } else { " ·" }, app.theme.accent));
+    }
+    let badge_width: usize = badges.iter().map(|(text, _)| text.chars().count()).sum();
+
+    let mut meta = format_duration(video.duration);
+    if show_views {
+        if let Some(count) = video.view_count {
+            meta.push(' ');
+            meta.push_str(&format_views(Some(count)));
+        }
+    }
+    let meta_width = meta.chars().count();
+    let room = usize::from(width)
+        .saturating_sub(4 + badge_width + meta_width)
+        .max(6);
+    spans[1] = Span::styled(truncate(&video.title, room), title_style);
+    for (text, color) in badges {
+        spans.push(Span::styled(
+            text,
+            if selected {
+                Style::default()
+            } else {
+                Style::default().fg(color)
+            },
+        ));
+    }
+    let used: usize = spans.iter().map(Span::width).sum();
+    if used + meta_width < usize::from(width) {
+        spans.push(Span::raw(
+            " ".repeat(usize::from(width) - used - meta_width),
+        ));
+    }
+    spans.push(Span::styled(
+        meta,
+        if selected {
+            Style::default()
+        } else {
+            Style::default().fg(app.theme.muted)
+        },
+    ));
+    Line::from(spans)
+}
+
+fn draw_list(frame: &mut Frame, area: Rect, app: &mut App, now: Instant) {
+    app.grid_columns = 1;
+    if app.feed.items.is_empty() {
+        draw_empty(frame, area, app, now);
+        return;
+    }
+    let area = Rect {
+        y: area.y.saturating_add(GRID_PAD_TOP),
+        height: area.height.saturating_sub(GRID_PAD_TOP),
+        ..area
+    };
+    let selected = app
+        .table_state
+        .selected()
+        .unwrap_or(0)
+        .min(app.feed.items.len() - 1);
+    let visible = usize::from(area.height).max(1);
+    let first = selected
+        .saturating_sub(visible / 2)
+        .min(app.feed.items.len().saturating_sub(visible));
+    let page_offset = app.feed_page.saturating_sub(1) * app.config.results;
+    let show_views = !app.feed_hides_view_counts();
+    let mut hits = Vec::new();
+    for row in 0..visible.min(app.feed.items.len() - first) {
+        let index = first + row;
+        let video = &app.feed.items[index];
+        let y = area.y + row as u16;
+        let line = list_row(
+            app,
+            video,
+            page_offset + index + 1,
+            show_views,
+            area.width,
+            index == selected,
+        );
+        let style = if index == selected {
+            app.theme.selection_style()
+        } else {
+            Style::default()
+        };
+        frame.render_widget(
+            Paragraph::new(line).style(style),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        hits.push(CardHit {
+            rect: Rect::new(area.x, y, area.width, 1),
+            index,
+        });
+    }
+    app.card_rects = hits;
+}
+
 fn card_title(app: &App, video: &Video, selected: bool, width: u16) -> Line<'static> {
+    let plain = app.config.plain_glyphs;
     let mut room = usize::from(width);
     let mut spans: Vec<Span<'static>> = Vec::new();
     if selected {
-        spans.push(Span::raw("▌ "));
+        spans.push(Span::raw(if plain { "> " } else { "▌ " }));
         room = room.saturating_sub(2);
     }
 
@@ -290,14 +503,17 @@ fn card_title(app: &App, video: &Video, selected: bool, width: u16) -> Line<'sta
     if video.is_live() {
         badges.push((" live", app.theme.error));
     }
+    if video.is_unavailable() {
+        badges.push((if plain { " private" } else { " ⚠" }, app.theme.error));
+    }
     if app.store.is_liked(&video.id) {
-        badges.push((" ♥", app.theme.error));
+        badges.push((if plain { " L" } else { " ♥" }, app.theme.error));
     }
     if app.store.is_watch_later(&video.id) {
-        badges.push((" »", app.theme.warn));
+        badges.push((if plain { " W" } else { " »" }, app.theme.warn));
     }
     if app.store.is_saved(&video.id) {
-        badges.push((" ·", app.theme.accent));
+        badges.push((if plain { " S" } else { " ·" }, app.theme.accent));
     }
     let badge_width: usize = badges.iter().map(|(text, _)| text.chars().count()).sum();
 
@@ -326,12 +542,7 @@ fn card_title(app: &App, video: &Video, selected: bool, width: u16) -> Line<'sta
             line.spans
                 .push(Span::raw(" ".repeat(usize::from(width) - used)));
         }
-        line = line.style(
-            Style::default()
-                .fg(app.theme.selection_fg)
-                .bg(app.theme.selection_bg)
-                .add_modifier(Modifier::BOLD),
-        );
+        line = line.style(app.theme.selection_style());
     }
     line
 }
@@ -343,10 +554,17 @@ fn card_meta(
     show_views: bool,
     width: u16,
 ) -> Line<'static> {
-    let text = Style::default().fg(Color::White);
+    let text = Style::default().fg(app.theme.text);
     let mut spans = vec![
-        Span::styled(number.to_string(), Style::default().fg(Color::White)),
-        Span::styled(" · ", Style::default().fg(app.theme.muted)),
+        Span::styled(number.to_string(), Style::default().fg(app.theme.text)),
+        Span::styled(
+            if app.config.plain_glyphs {
+                " - "
+            } else {
+                " · "
+            },
+            Style::default().fg(app.theme.muted),
+        ),
     ];
     let room = usize::from(width);
     let mut used: usize = spans.iter().map(Span::width).sum();
@@ -361,7 +579,10 @@ fn card_meta(
         if let Some(count) = video.view_count {
             let views = format_views(Some(count));
             if used + 3 + views.len() <= room {
-                spans.push(Span::styled(" ~ ", Style::default().fg(Color::White)));
+                spans.push(Span::styled(
+                    if app.config.plain_glyphs { "  " } else { " ~ " },
+                    Style::default().fg(app.theme.muted),
+                ));
                 spans.push(Span::styled(views, text));
             }
         }
@@ -456,7 +677,11 @@ fn draw_empty(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
     } else if let Some(notice) = &app.feed.notice {
         notice.clone()
     } else {
-        "no results · press / to search".to_string()
+        if app.config.plain_glyphs {
+            "no results - press / to search".to_string()
+        } else {
+            "no results · press / to search".to_string()
+        }
     };
     let width = area.width.saturating_sub(4).clamp(1, 100);
     let estimated = message.chars().count().div_ceil(usize::from(width)) as u16;
@@ -473,33 +698,113 @@ fn draw_empty(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
     );
 }
 
+fn draw_now_playing(frame: &mut Frame, area: Rect, app: &App) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let text = now_playing_text(app);
+    let truncated = truncate(&text, usize::from(area.width));
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncated,
+            Style::default().fg(app.theme.accent),
+        ))),
+        area,
+    );
+}
+
+fn clock(seconds: f64) -> String {
+    format_duration(Some(seconds.max(0.0) as u64))
+}
+
+fn now_playing_text(app: &App) -> String {
+    let Some(player) = &app.now_playing else {
+        return String::new();
+    };
+    let plain = app.config.plain_glyphs;
+    let icon = if player.paused {
+        if plain {
+            "||"
+        } else {
+            "⏸"
+        }
+    } else if plain {
+        ">"
+    } else {
+        "▶"
+    };
+    let track = if player.total > 1 {
+        format!(" {}/{}", player.index + 1, player.total)
+    } else {
+        String::new()
+    };
+    let time = match (player.position, player.duration) {
+        (Some(position), Some(duration)) => {
+            format!("  {}/{}", clock(position), clock(duration))
+        }
+        (Some(position), None) => format!("  {}", clock(position)),
+        _ => String::new(),
+    };
+    let volume = player
+        .volume
+        .map(|volume| format!("  vol {volume}"))
+        .unwrap_or_default();
+    format!("{icon}{track} {}{time}{volume}", player.title)
+}
+
 fn draw_status(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
-    let full: Vec<(&str, &str)> = vec![
-        ("enter", "play"),
-        ("d", "download"),
-        ("c", "channel"),
-        ("R", "refresh"),
-        ("n", "next page"),
-        ("p", "prev page"),
-        ("esc", "back"),
-        ("/", "search"),
-        ("?", "help"),
-        ("q", "quit"),
-    ];
-    let compact: Vec<(&str, &str)> = vec![
-        ("enter", "play"),
-        ("n", "next"),
-        ("p", "prev"),
-        ("d", "download"),
-        ("/", "search"),
-        ("q", "quit"),
-    ];
+    let plain = app.config.plain_glyphs;
+    let playing = app.now_playing.is_some();
+    let full: Vec<(&str, &str)> = if playing {
+        vec![
+            ("space", "pause"),
+            (",/.", "seek"),
+            ("[/]", "track"),
+            ("-/+", "volume"),
+            ("x", "stop"),
+            ("?", "help"),
+            ("q", "quit"),
+        ]
+    } else {
+        vec![
+            ("enter", "play"),
+            ("d", "download"),
+            ("v", "view"),
+            ("T", "theme"),
+            (":", "commands"),
+            ("R", "refresh"),
+            ("n", "next page"),
+            ("p", "prev page"),
+            ("esc", "back"),
+            ("/", "search"),
+            ("?", "help"),
+            ("q", "quit"),
+        ]
+    };
+    let compact: Vec<(&str, &str)> = if playing {
+        vec![
+            ("space", "pause"),
+            ("x", "stop"),
+            ("?", "help"),
+            ("q", "quit"),
+        ]
+    } else {
+        vec![
+            ("enter", "play"),
+            ("d", "download"),
+            ("v", "view"),
+            (":", "cmd"),
+            ("/", "search"),
+            ("q", "quit"),
+        ]
+    };
+    let separator = if plain { " - " } else { " · " };
     let available = usize::from(area.width).saturating_sub(24);
-    let (full_guide, full_width) = guide_line(&full, " · ", &app.theme);
+    let (full_guide, full_width) = guide_line(&full, separator, &app.theme);
     let (guide, guide_w) = if full_width <= available {
         (full_guide, full_width)
     } else {
-        guide_line(&compact, " · ", &app.theme)
+        guide_line(&compact, separator, &app.theme)
     };
     let guide_width = if guide_w < usize::from(area.width) {
         guide_w as u16 + 1
@@ -511,10 +816,12 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
 
     let left = if let Some(Overlay::Search(input)) = &app.overlay {
         let hint = if crate::app::App::looks_like_url(&input.value) {
-            "enter opens this url  ·  esc cancel".to_string()
+            format!("enter opens this url  {separator}esc cancel")
         } else {
             match yt::parse_search(&input.value).filter {
-                Some(filter) => format!("filter :{filter}  ·  enter search  ·  esc cancel"),
+                Some(filter) => {
+                    format!("filter :{filter}  {separator}enter search  {separator}esc cancel")
+                }
                 None => "filters  :today  :week  :4k  :hd  :live  :short".to_string(),
             }
         };
@@ -524,10 +831,12 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
         ))
     } else {
         let (text, color) = if let Some(toast) = app.active_toast(now) {
-            let prefix = match toast.kind {
-                ToastKind::Info => "· ",
-                ToastKind::Success => "✓ ",
-                ToastKind::Error => "! ",
+            let prefix = match (toast.kind, plain) {
+                (ToastKind::Info, false) => "· ",
+                (ToastKind::Info, true) => "- ",
+                (ToastKind::Success, false) => "✓ ",
+                (ToastKind::Success, true) => "ok ",
+                (ToastKind::Error, _) => "! ",
             };
             let color = match toast.kind {
                 ToastKind::Info => app.theme.muted,
@@ -535,9 +844,31 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
                 ToastKind::Error => app.theme.error,
             };
             (format!("{prefix}{}", toast.text), color)
-        } else if let Some(download) = &app.download {
+        } else if playing {
+            (now_playing_text(app), app.theme.accent)
+        } else if let Some(download) = app.active_download() {
+            let active = app
+                .downloads
+                .iter()
+                .filter(|download| {
+                    matches!(
+                        download.status,
+                        DownloadStatus::Queued | DownloadStatus::Running
+                    )
+                })
+                .count();
+            let arrow = if plain { "dl" } else { "↓" };
+            let more = if active > 1 {
+                format!("  (+{} queued)", active - 1)
+            } else {
+                String::new()
+            };
             (
-                format!("↓ {}%  {}", download.percent, truncate(&download.title, 34)),
+                format!(
+                    "{arrow} {}%  {}{more}",
+                    download.percent,
+                    truncate(&download.title, 30)
+                ),
                 app.theme.warn,
             )
         } else if app.loading {
@@ -552,7 +883,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
         } else {
             (
                 format!(
-                    "{} saved · {} history",
+                    "{} saved{separator}{} history",
                     app.store.saved.len(),
                     app.store.history.len()
                 ),
@@ -571,10 +902,238 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App, now: Instant) {
 fn draw_overlay(frame: &mut Frame, area: Rect, app: &App, overlay: &Overlay) {
     match overlay {
         Overlay::Search(_) => {}
+        Overlay::Palette(input) => draw_palette(frame, area, app, input),
         Overlay::Quality { index } => draw_quality(frame, area, app, *index),
         Overlay::Help => draw_help(frame, area, app),
         Overlay::Update(update) => draw_update(frame, area, app, update),
+        Overlay::Downloads { index } => draw_downloads(frame, area, app, *index),
+        Overlay::Theme { index, .. } => draw_theme(frame, area, app, *index),
     }
+}
+
+fn draw_palette(frame: &mut Frame, area: Rect, app: &App, input: &crate::app::TextInput) {
+    if area.width < 20 || area.height < 3 {
+        return;
+    }
+    let width = area.width.saturating_sub(8).clamp(30, 64).min(area.width);
+    let rect = centered(area, width, 3);
+    frame.render_widget(Clear, rect);
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .split(rect);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "command",
+            Style::default().fg(app.theme.muted),
+        ))),
+        rows[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                ": ",
+                Style::default()
+                    .fg(app.theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(input.value.clone(), Style::default().fg(app.theme.text)),
+        ])),
+        rows[1],
+    );
+    let cursor_x = rect
+        .x
+        .saturating_add(2)
+        .saturating_add(input.cursor_width() as u16)
+        .min(rect.right().saturating_sub(1));
+    frame.set_cursor_position((cursor_x, rows[1].y));
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            if app.config.plain_glyphs {
+                "enter run - esc cancel - themes, downloads, queue, saved, url..."
+            } else {
+                "enter run · esc cancel · themes, downloads, queue, saved, url…"
+            },
+            Style::default().fg(app.theme.muted),
+        ))),
+        rows[2],
+    );
+}
+
+fn download_label(status: DownloadStatus, plain: bool) -> &'static str {
+    match status {
+        DownloadStatus::Queued => {
+            if plain {
+                ".."
+            } else {
+                "…"
+            }
+        }
+        DownloadStatus::Running => {
+            if plain {
+                "dl"
+            } else {
+                "↓"
+            }
+        }
+        DownloadStatus::Done => {
+            if plain {
+                "ok"
+            } else {
+                "✓"
+            }
+        }
+        DownloadStatus::Failed => "!",
+        DownloadStatus::Cancelled => "x",
+    }
+}
+
+fn draw_downloads(frame: &mut Frame, area: Rect, app: &App, index: usize) {
+    if area.width < 24 || area.height < 5 {
+        return;
+    }
+    let width = (area.width / 2).clamp(36, 72).min(area.width);
+    let height = (app.downloads.len() as u16 + 3)
+        .max(5)
+        .min(area.height.saturating_sub(1));
+    let rect = centered(area, width, height);
+    frame.render_widget(Clear, rect);
+    let sections = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .split(rect);
+    let active = app
+        .downloads
+        .iter()
+        .filter(|download| {
+            matches!(
+                download.status,
+                DownloadStatus::Queued | DownloadStatus::Running
+            )
+        })
+        .count();
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!("downloads · {active} active"),
+            Style::default().fg(app.theme.muted),
+        ))),
+        sections[0],
+    );
+    if app.downloads.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "No downloads yet. Press `d` on a video to pick a quality.",
+                Style::default().fg(app.theme.muted),
+            ))),
+            sections[1],
+        );
+    } else {
+        let plain = app.config.plain_glyphs;
+        let items: Vec<ListItem> = app
+            .downloads
+            .iter()
+            .map(|download| {
+                let label = download_label(download.status, plain);
+                let detail = download
+                    .message
+                    .as_deref()
+                    .map(|message| format!("  {}", truncate(message, 28)))
+                    .unwrap_or_default();
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!("{label:>2} "),
+                        Style::default().fg(match download.status {
+                            DownloadStatus::Done => app.theme.success,
+                            DownloadStatus::Failed => app.theme.error,
+                            DownloadStatus::Cancelled => app.theme.muted,
+                            _ => app.theme.warn,
+                        }),
+                    ),
+                    Span::styled(
+                        format!("{:>3}%  ", download.percent),
+                        Style::default().fg(app.theme.text),
+                    ),
+                    Span::styled(
+                        truncate(&download.title, 34),
+                        Style::default().fg(app.theme.text),
+                    ),
+                    Span::styled(detail, Style::default().fg(app.theme.muted)),
+                ]))
+            })
+            .collect();
+        let mut state = ListState::default();
+        state.select(Some(index.min(app.downloads.len() - 1)));
+        let list = List::new(items)
+            .highlight_symbol(if plain { "> " } else { "▌ " })
+            .highlight_style(app.theme.selection_style());
+        frame.render_stateful_widget(list, sections[1], &mut state);
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "c cancel · C clear finished · ctrl+d close",
+            Style::default().fg(app.theme.muted),
+        ))),
+        sections[2],
+    );
+}
+
+fn draw_theme(frame: &mut Frame, area: Rect, app: &App, index: usize) {
+    if area.width < 24 || area.height < 5 {
+        return;
+    }
+    let names = crate::theme::picker_names(&app.paths.config_dir);
+    let width = (area.width / 3).clamp(30, 48).min(area.width);
+    let height = (names.len() as u16 + 3)
+        .max(5)
+        .min(area.height.saturating_sub(1));
+    let rect = centered(area, width, height);
+    frame.render_widget(Clear, rect);
+    let sections = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .split(rect);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!("theme · {}", app.theme_choice),
+            Style::default().fg(app.theme.muted),
+        ))),
+        sections[0],
+    );
+    let items: Vec<ListItem> = names
+        .iter()
+        .map(|name| {
+            ListItem::new(Line::from(vec![
+                Span::styled(name.clone(), Style::default().fg(app.theme.text)),
+                Span::styled(
+                    format!("  {}", crate::theme::picker_description(name)),
+                    Style::default().fg(app.theme.muted),
+                ),
+            ]))
+        })
+        .collect();
+    let mut state = ListState::default();
+    state.select(Some(index.min(names.len().saturating_sub(1))));
+    let list = List::new(items)
+        .highlight_symbol(if app.config.plain_glyphs {
+            "> "
+        } else {
+            "▌ "
+        })
+        .highlight_style(app.theme.selection_style());
+    frame.render_stateful_widget(list, sections[1], &mut state);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "j/k preview · enter save · esc revert",
+            Style::default().fg(app.theme.muted),
+        ))),
+        sections[2],
+    );
 }
 
 fn draw_update(frame: &mut Frame, area: Rect, app: &App, update: &crate::update::Update) {
@@ -669,12 +1228,13 @@ fn draw_quality(frame: &mut Frame, area: Rect, app: &App, index: usize) {
         .collect();
     let mut state = ListState::default();
     state.select(Some(index));
-    let list = List::new(items).highlight_symbol("▌ ").highlight_style(
-        Style::default()
-            .fg(app.theme.selection_fg)
-            .bg(app.theme.selection_bg)
-            .add_modifier(Modifier::BOLD),
-    );
+    let list = List::new(items)
+        .highlight_symbol(if app.config.plain_glyphs {
+            "> "
+        } else {
+            "▌ "
+        })
+        .highlight_style(app.theme.selection_style());
     frame.render_stateful_widget(list, sections[1], &mut state);
 
     frame.render_widget(
@@ -686,16 +1246,20 @@ fn draw_quality(frame: &mut Frame, area: Rect, app: &App, index: usize) {
     );
 }
 
-fn draw_rule(frame: &mut Frame, area: Rect, theme: &Theme) {
+fn draw_rule(frame: &mut Frame, area: Rect, app: &App) {
     if area.height == 0 || area.width == 0 {
         return;
     }
     let width = usize::from(area.width).min(TOP_RULE.chars().count());
-    let rule: String = TOP_RULE.chars().take(width).collect();
+    let rule: String = if app.config.plain_glyphs {
+        "-".repeat(width)
+    } else {
+        TOP_RULE.chars().take(width).collect()
+    };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             rule,
-            Style::default().fg(theme.accent2),
+            Style::default().fg(app.theme.accent2),
         ))),
         Rect::new(area.x, area.y, area.width, 1),
     );
@@ -707,8 +1271,16 @@ fn draw_bottom_rule(frame: &mut Frame, area: Rect, app: &App) {
     }
     let flipped = flip_rule(BOTTOM_RULE);
     let chars: Vec<char> = flipped.chars().collect();
-    let width = usize::from(area.width).min(chars.len());
-    let tail: String = chars[chars.len() - width..].iter().collect();
+    let width = if app.config.plain_glyphs {
+        usize::from(area.width)
+    } else {
+        usize::from(area.width).min(chars.len())
+    };
+    let tail: String = if app.config.plain_glyphs {
+        "-".repeat(width)
+    } else {
+        chars[chars.len() - width..].iter().collect()
+    };
     let start_x = area
         .x
         .saturating_add(area.width.saturating_sub(width as u16));
@@ -725,11 +1297,11 @@ fn draw_search(frame: &mut Frame, area: Rect, app: &App) {
     if area.height == 0 || area.width == 0 {
         return;
     }
-    let input = match &app.overlay {
-        Some(Overlay::Search(input)) => Some(input),
-        _ => None,
+    let (prefix, input, show_cursor) = match &app.overlay {
+        Some(Overlay::Search(input)) => ("/ ", Some(input), true),
+        Some(Overlay::Palette(input)) => (": ", Some(input), false),
+        _ => ("/ ", None, false),
     };
-    let prefix = "/ ";
     let mut spans = vec![Span::styled(
         prefix,
         Style::default()
@@ -744,16 +1316,22 @@ fn draw_search(frame: &mut Frame, area: Rect, app: &App) {
                 Style::default().fg(app.theme.text),
             ));
             frame.render_widget(Paragraph::new(Line::from(spans)), row);
-            let cursor_x = area
-                .x
-                .saturating_add(prefix.chars().count() as u16)
-                .saturating_add(input.cursor_width() as u16)
-                .min(row.right().saturating_sub(1));
-            frame.set_cursor_position((cursor_x, row.y));
+            if show_cursor {
+                let cursor_x = area
+                    .x
+                    .saturating_add(prefix.chars().count() as u16)
+                    .saturating_add(input.cursor_width() as u16)
+                    .min(row.right().saturating_sub(1));
+                frame.set_cursor_position((cursor_x, row.y));
+            }
         }
         None => {
             spans.push(Span::styled(
-                "search youtube · filters".to_string(),
+                if app.config.plain_glyphs {
+                    "search youtube - filters".to_string()
+                } else {
+                    "search youtube · filters".to_string()
+                },
                 Style::default().fg(app.theme.muted),
             ));
             frame.render_widget(Paragraph::new(Line::from(spans)), row);
@@ -763,7 +1341,7 @@ fn draw_search(frame: &mut Frame, area: Rect, app: &App) {
 
 fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
     let width = area.width.saturating_sub(6).clamp(36, 86).min(area.width);
-    let height = area.height.saturating_sub(2).min(34).min(area.height);
+    let height = area.height.saturating_sub(2).min(42).min(area.height);
     let rect = centered(area, width, height);
     frame.render_widget(Clear, rect);
 
@@ -827,6 +1405,39 @@ fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
             ],
             &app.theme,
         ),
+        Line::from(""),
+        section("view & commands", &app.theme),
+        hint_line(
+            &[
+                ("v", "list/grid"),
+                ("T", "theme picker"),
+                (":", "command palette"),
+                ("ctrl+d", "downloads"),
+                ("U", "undo removal"),
+                ("mouse", "click/wheel (config)"),
+            ],
+            &app.theme,
+        ),
+        Line::from(Span::styled(
+            ":theme nord   :list   :columns 3   :downloads   :queue",
+            Style::default().fg(app.theme.muted),
+        )),
+        Line::from(""),
+        section("player", &app.theme),
+        hint_line(
+            &[
+                ("space", "pause"),
+                (", .", "seek"),
+                ("[ ]", "track"),
+                ("- +", "volume"),
+                ("x", "stop"),
+            ],
+            &app.theme,
+        ),
+        Line::from(Span::styled(
+            "now-playing bar follows mpv over its IPC socket",
+            Style::default().fg(app.theme.muted),
+        )),
         Line::from(""),
         section("filters", &app.theme),
         Line::from(Span::styled(
@@ -958,7 +1569,9 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{Feed, FeedKind};
+    use crate::app::{
+        DownloadStatus, DownloadView, Feed, FeedKind, NowPlaying, Overlay, TextInput,
+    };
     use crate::config::{Config, Paths};
     use crate::store::Store;
     use ratatui::backend::TestBackend;
@@ -1571,5 +2184,144 @@ mod tests {
             .unwrap();
         let all = screen_text(&terminal);
         assert!(all.contains("Nothing queued"), "empty notice: {all}");
+    }
+
+    fn simple_feed(items: Vec<crate::yt::Video>) -> Feed {
+        Feed {
+            title: "Search · rust".into(),
+            source: "https://example.com".into(),
+            kind: FeedKind::Search,
+            subtitle: "SEARCH  ·  1 RESULTS".into(),
+            items,
+            notice: None,
+            auth: false,
+            fetched_at: 0,
+        }
+    }
+
+    fn draw_once(backend: TestBackend, app: &mut App) -> String {
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw(frame, app, Instant::now()))
+            .unwrap();
+        screen_text(&terminal)
+    }
+
+    #[test]
+    fn plain_glyphs_replace_the_decorative_rules() {
+        let backend = TestBackend::new(120, 20);
+        let mut app = app();
+        app.config.plain_glyphs = true;
+        let text = draw_once(backend, &mut app);
+        assert!(!text.contains("▷"), "plain mode lost the top rule: {text}");
+        assert!(
+            !text.contains("°"),
+            "plain mode lost the bottom rule: {text}"
+        );
+    }
+
+    #[test]
+    fn list_view_renders_rows() {
+        let backend = TestBackend::new(100, 20);
+        let mut app = app();
+        app.list_view = true;
+        app.view = View::Browse;
+        let feed = simple_feed(vec![crate::yt::Video {
+            id: "v1".into(),
+            title: "List row".into(),
+            ..crate::yt::Video::default()
+        }]);
+        app.feed = feed;
+        app.table_state.select(Some(0));
+        let text = draw_once(backend, &mut app);
+        assert!(text.contains("List row"), "{text}");
+    }
+
+    #[test]
+    fn now_playing_bar_shows_position_and_track() {
+        let backend = TestBackend::new(120, 20);
+        let mut app = app();
+        app.view = View::Browse;
+        app.now_playing = Some(NowPlaying {
+            title: "Playing video".into(),
+            index: 0,
+            total: 1,
+            paused: false,
+            position: Some(5.0),
+            duration: Some(60.0),
+            volume: Some(50),
+        });
+        let text = draw_once(backend, &mut app);
+        assert!(text.contains("Playing video"), "{text}");
+        assert!(text.contains("0:05"), "{text}");
+        assert!(text.contains("1:00"), "{text}");
+    }
+
+    #[test]
+    fn downloads_overlay_lists_jobs() {
+        let backend = TestBackend::new(120, 20);
+        let mut app = app();
+        app.overlay = Some(Overlay::Downloads { index: 0 });
+        app.downloads = vec![DownloadView {
+            job_id: 1,
+            title: "clip.mp4".into(),
+            percent: 40,
+            status: DownloadStatus::Running,
+            message: None,
+        }];
+        let text = draw_once(backend, &mut app);
+        assert!(text.contains("downloads"), "{text}");
+        assert!(text.contains("clip.mp4"), "{text}");
+    }
+
+    #[test]
+    fn stale_notice_has_its_own_banner_row() {
+        let backend = TestBackend::new(120, 20);
+        let mut app = app();
+        app.stale_notice = Some("Stale — refresh failed: boom".into());
+        let text = draw_once(backend, &mut app);
+        assert!(text.contains("Stale — refresh failed"), "{text}");
+    }
+
+    #[test]
+    fn unavailable_video_shows_a_placeholder() {
+        let backend = TestBackend::new(120, 20);
+        let mut app = app();
+        app.view = View::Browse;
+        let feed = simple_feed(vec![crate::yt::Video {
+            id: "pv".into(),
+            title: "[Private video]".into(),
+            ..crate::yt::Video::default()
+        }]);
+        app.feed = feed;
+        app.table_state.select(Some(0));
+        let text = draw_once(backend, &mut app);
+        assert!(text.contains("[ private ]"), "{text}");
+    }
+
+    #[test]
+    fn palette_overlay_renders_the_command_prompt() {
+        let backend = TestBackend::new(120, 20);
+        let mut app = app();
+        app.overlay = Some(Overlay::Palette(TextInput {
+            value: "list".into(),
+            cursor: 4,
+        }));
+        let text = draw_once(backend, &mut app);
+        assert!(text.contains("command"), "{text}");
+        assert!(text.contains("list"), "{text}");
+    }
+
+    #[test]
+    fn theme_overlay_lists_preset_names() {
+        let backend = TestBackend::new(120, 20);
+        let mut app = app();
+        app.overlay = Some(Overlay::Theme {
+            index: 0,
+            original_choice: "auto".into(),
+        });
+        let text = draw_once(backend, &mut app);
+        assert!(text.contains("theme ·"), "{text}");
+        assert!(text.contains("gruvbox"), "{text}");
     }
 }
